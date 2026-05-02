@@ -1,0 +1,101 @@
+================================================================================
+                    BONN数据集测试与评估 - 快速命令
+================================================================================
+
+【方式1】一键评估脚本
+--------------------------------------------------------------------------------
+cd ~/yolo_sam_orbslam\(3\)/evaluation
+./run_bonn_evaluation.sh rgbd_bonn_person_tracking2
+./run_bonn_evaluation.sh rgbd_bonn_crowd2
+./run_bonn_evaluation.sh rgbd_bonn_crowd3
+
+
+【方式2】手动分步执行
+--------------------------------------------------------------------------------
+
+# Step 1: 运行SLAM
+cd ~/yolo_sam_orbslam\(3\)
+./Examples/RGB-D/rgbd_tum \
+    Vocabulary/ORBvoc.txt \
+    Examples/RGB-D/Bonn.yaml \
+    dataset/rgbd_bonn_person_tracking2 \
+    dataset/rgbd_bonn_person_tracking2/associations.txt
+
+# Step 2: 评估ATE (使用原始GT)
+python3 evaluation/evaluate_ate_rgbd.py \
+    dataset/rgbd_bonn_person_tracking2/groundtruth.txt \
+    CameraTrajectory.txt \
+    --verbose --max_difference 0.05
+
+# Step 3: 评估ATE (使用插值GT，更精确)
+python3 evaluation/evaluate_ate_rgbd.py \
+    dataset/rgbd_bonn_person_tracking2/groundtruth_interp.txt \
+    CameraTrajectory.txt \
+    --verbose --max_difference 0.02
+
+# Step 4: 生成诊断图
+python3 evaluation/diagnose_bonn.py \
+    dataset/rgbd_bonn_person_tracking2/groundtruth.txt \
+    CameraTrajectory.txt \
+    bonn_diag
+
+
+【方式3】批量评估所有BONN数据集
+--------------------------------------------------------------------------------
+for ds in rgbd_bonn_person_tracking2 rgbd_bonn_crowd2 rgbd_bonn_crowd3; do
+    echo "=== 评估 $ds ==="
+    ./evaluation/run_bonn_evaluation.sh $ds
+done
+
+
+【评估指标解读】
+--------------------------------------------------------------------------------
+| ATE RMSE    | 评级   | 说明                                |
+|-------------|--------|-------------------------------------|
+| < 5 cm      | 优秀   | 非常高精度，静态场景可达到          |
+| 5-10 cm     | 良好   | 正常动态场景的良好结果              |
+| 10-20 cm    | 一般   | 快速运动或复杂场景                  |
+| 20-50 cm    | 较差   | 可能存在跟踪问题                    |
+| > 50 cm     | 差     | 需要检查是否有跟踪丢失              |
+
+注意：BONN数据集由于运动激烈(平均0.21m/s)，10-30cm的ATE是正常的！
+
+
+【对比TUM数据集】
+--------------------------------------------------------------------------------
+# TUM walking_static (相机几乎静止)
+./Examples/RGB-D/rgbd_tum \
+    Vocabulary/ORBvoc.txt \
+    Examples/RGB-D/TUM3.yaml \
+    dataset/rgbd_dataset_freiburg3_walking_static \
+    dataset/rgbd_dataset_freiburg3_walking_static/associations.txt
+
+python3 evaluation/evaluate_ate_rgbd.py \
+    dataset/rgbd_dataset_freiburg3_walking_static/groundtruth.txt \
+    CameraTrajectory.txt --verbose
+
+
+【查看诊断图】
+--------------------------------------------------------------------------------
+# 如果有图形界面
+eog *_diagnosis.png
+
+# 或者用xdg-open
+xdg-open bonn_diag_diagnosis.png
+
+
+【常见问题排查】
+--------------------------------------------------------------------------------
+1. "轨迹文件为空"
+   - 检查SLAM是否成功运行
+   - 查看终端输出是否有"Track lost"
+
+2. "ATE很大(>1m)"
+   - 检查时间戳是否匹配
+   - 尝试增大 --max_difference 参数
+
+3. "匹配帧数很少"
+   - 时间戳格式可能不对
+   - 使用插值GT可能改善
+
+================================================================================

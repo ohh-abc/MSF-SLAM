@@ -1,0 +1,49 @@
+%YAML:1.0
+
+# =============================================
+# 稠密建图配置文件 (DenseMapper Config)
+# 修改后无需重新编译，重新运行即可生效
+# =============================================
+
+# ===== 基础参数 =====
+DenseMapping.voxel_resolution: 0.002    # 体素分辨率（米），0.005=5mm, 0.01=10mm, 0.02=20mm, 0.03=30mm
+DenseMapping.min_depth: 0.3             # 最小深度（米）
+DenseMapping.max_depth: 5.0             # 最大深度（米）
+DenseMapping.downsample_step: 1         # 降采样步长（像素），1=每个像素都参与，2=隔一个像素采样
+DenseMapping.enable_dynamic_filtering: 1  # 动态过滤开关，1=启用，0=禁用
+DenseMapping.enable_voxelization: 0     # 体素化开关，1=启用体素融合，0=直接累积原始点云
+DenseMapping.verbose: 0                 # 调试输出，1=启用，0=禁用
+
+# ===== 几何深度残差参数 (公式14-15) =====
+DenseMapping.noise_coefficient_kn: 0.001         # 传感器噪声系数 k_n
+DenseMapping.geometric_weight_alpha: 0.6         # 几何-语义平衡因子 α
+DenseMapping.geometric_residual_threshold: 0.05  # 几何残差安全阈值（米）
+
+# ===== TSDF融合参数 (公式17) =====
+DenseMapping.tsdf_truncation: 0.04      # TSDF截断距离（米）
+DenseMapping.max_weight_wmax: 10.0      # 单次观测最大权重上限
+DenseMapping.weight_threshold: 100.0    # 累积权重阈值
+DenseMapping.psi_threshold: 0.3         # Ψ函数阈值
+
+# ===== 时空置信度参数 (公式18) =====
+DenseMapping.confidence_reward: 0.1     # 置信度奖励
+DenseMapping.confidence_punish: 0.3     # 置信度惩罚
+DenseMapping.survive_threshold: 0.3     # 生存阈值
+DenseMapping.initial_confidence: 0.5    # 初始置信度
+
+# ===== 统计滤波参数 (公式19-20) =====
+DenseMapping.enable_statistical_filter: 1  # 统计滤波开关，1=启用，0=禁用
+DenseMapping.sor_k_neighbors: 50           # SOR邻域点数
+DenseMapping.sor_beta: 1.0                 # 标准差倍率因子
+
+# ===== 多视图几何参数 =====
+DenseMapping.min_covisible_keyframes: 2    # 最少共视关键帧数
+DenseMapping.reference_keyframe_count: 3   # 参考关键帧数量
+
+# ===== 语义掩膜参数 =====
+DenseMapping.mask_dilation_size: 2         # 掩膜膨胀大小（减小，避免把静态边界过度过滤）
+DenseMapping.temporal_mask_history: 3      # 时序掩膜历史帧数（减小，减少长时误删）
+
+# ===== 深度图参数 =====
+DenseMapping.depth_map_factor: 5000.0      # 深度图缩放因子（TUM数据集通常为5000）
+DenseMapping.depth_range_max: 6.0          # 深度最大范围（米）
