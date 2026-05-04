@@ -1,29 +1,29 @@
 # MSF-SLAM
 
-ORB-SLAM3 extended with YOLO + SAM2 semantic segmentation for robust SLAM in dynamic scenes, plus optional dense TSDF mapping.
+在 ORB-SLAM3 基础上扩展了 YOLO + SAM2 语义分割，用于动态场景下的鲁棒 SLAM，并支持可选的稠密 TSDF 建图。
 
 ---
 
-## Dependencies
+## 依赖项
 
 ```bash
-# Core
+# 核心依赖
 sudo apt install -y cmake libgl1-mesa-dev libglew-dev libboost-all-dev libeigen3-dev
 
-# OpenCV 4.x (with contrib modules)
+# OpenCV 4.x（含 contrib 模块）
 sudo apt install -y libopencv-dev libopencv-contrib-dev
 
 # PCL
 sudo apt install -y libpcl-dev
 
-# Pangolin (build from source)
+# Pangolin（从源码编译）
 git clone https://github.com/stevenlovegrove/Pangolin.git
 cd Pangolin && cmake -B build && cmake --build build -j$(nproc) && sudo cmake --install build
 cd ..
 
-# ONNX Runtime (for YOLO + SAM2)
-# Download pre-built from https://github.com/microsoft/onnxruntime/releases
-# Then extract to /usr/local (or set ONNXRUNTIME_ROOT_PATH in CMake)
+# ONNX Runtime（用于 YOLO + SAM2）
+# 从 https://github.com/microsoft/onnxruntime/releases 下载预编译版本
+# 然后解压到 /usr/local（或在 CMake 中设置 ONNXRUNTIME_ROOT_PATH）
 tar -xf onnxruntime-linux-x64-*.tgz
 sudo cp -r onnxruntime-linux-x64-*/include/* /usr/local/include/
 sudo cp -r onnxruntime-linux-x64-*/lib/*     /usr/local/lib/
@@ -32,48 +32,48 @@ sudo ldconfig
 
 ---
 
-## Build
+## 编译
 
 ```bash
 git clone <repo_url> MSF-SLAM && cd MSF-SLAM
 
-# Build Thirdparty libraries
+# 编译第三方库
 chmod +x build.sh && ./build.sh
 
-# Or build manually
+# 或手动编译
 mkdir build && cd build
 cmake .. -DCMAKE_BUILD_TYPE=Release
 make -j$(nproc)
 cd ..
 ```
 
-> **TensorRT** (optional, faster inference):
+> **TensorRT**（可选，加速推理）：
 > ```bash
 > cmake .. -DCMAKE_BUILD_TYPE=Release -DUSE_TENSORRT=ON
 > ```
 
 ---
 
-## ONNX Models
+## ONNX 模型
 
-Pre-trained ONNX models must be placed in `models/`:
+预训练 ONNX 模型须放置于 `models/` 目录下：
 
-| File | Description |
+| 文件 | 说明 |
 |------|-------------|
-| `yolov11n.onnx` | YOLOv11-nano — dynamic object detection |
-| `image_encoder.onnx` | SAM2 image encoder |
-| `image_decoder.onnx` | SAM2 mask decoder |
-| `memory_encoder.onnx` | SAM2 memory encoder |
-| `memory_attention_opt.onnx` | SAM2 memory attention |
+| `yolov11n.onnx` | YOLOv11-nano — 动态目标检测 |
+| `image_encoder.onnx` | SAM2 图像编码器 |
+| `image_decoder.onnx` | SAM2 掩码解码器 |
+| `memory_encoder.onnx` | SAM2 记忆编码器 |
+| `memory_attention_opt.onnx` | SAM2 记忆注意力模块 |
 
-Download links: [SAM2 ONNX](https://github.com/IDEA-Research/Grounded-SAM-2) · [YOLOv11](https://github.com/ultralytics/assets/releases)
+下载链接：[SAM2 ONNX](https://github.com/IDEA-Research/Grounded-SAM-2) · [YOLOv11](https://github.com/ultralytics/assets/releases)
 
 ---
 
-## Dataset Preparation — TUM RGB-D
+## 数据集准备 — TUM RGB-D
 
-1. Download a sequence from [https://cvg.cit.tum.de/data/datasets/rgbd-dataset](https://cvg.cit.tum.de/data/datasets/rgbd-dataset)
-2. Extract to `dataset/`:
+1. 从 [https://cvg.cit.tum.de/data/datasets/rgbd-dataset](https://cvg.cit.tum.de/data/datasets/rgbd-dataset) 下载序列
+2. 解压到 `dataset/` 目录：
    ```
    dataset/
    └── rgbd_dataset_freiburg3_walking_xyz/
@@ -83,18 +83,18 @@ Download links: [SAM2 ONNX](https://github.com/IDEA-Research/Grounded-SAM-2) · 
        ├── depth.txt
        └── groundtruth.txt
    ```
-3. Generate `associations.txt`:
+3. 生成 `associations.txt`：
    ```bash
    python3 tools/associate_tum.py dataset/rgbd_dataset_freiburg3_walking_xyz
-   # Output: dataset/rgbd_dataset_freiburg3_walking_xyz/associations.txt
-   # Options:
-   #   --max_diff 0.02    max timestamp difference in seconds (default: 0.02)
-   #   -o path.txt        custom output path
+   # 输出：dataset/rgbd_dataset_freiburg3_walking_xyz/associations.txt
+   # 可选参数：
+   #   --max_diff 0.02    时间戳最大差值（秒，默认：0.02）
+   #   -o path.txt        自定义输出路径
    ```
 
 ---
 
-## Run
+## 运行
 
 ### RGB-D TUM
 
@@ -106,7 +106,7 @@ Download links: [SAM2 ONNX](https://github.com/IDEA-Research/Grounded-SAM-2) · 
     dataset/rgbd_dataset_freiburg3_walking_xyz/associations.txt
 ```
 
-Use `TUM1.yaml` / `TUM2.yaml` / `TUM3.yaml` for fr1 / fr2 / fr3 sequences respectively.
+fr1 / fr2 / fr3 序列分别使用 `TUM1.yaml` / `TUM2.yaml` / `TUM3.yaml`。
 
 ### RGB-D RealSense D435i
 
@@ -116,7 +116,7 @@ Use `TUM1.yaml` / `TUM2.yaml` / `TUM3.yaml` for fr1 / fr2 / fr3 sequences respec
     Examples/RGB-D/RealSense_D435i.yaml
 ```
 
-### Monocular TUM
+### 单目 TUM
 
 ```bash
 ./Examples/Monocular/mono_tum \
@@ -127,36 +127,36 @@ Use `TUM1.yaml` / `TUM2.yaml` / `TUM3.yaml` for fr1 / fr2 / fr3 sequences respec
 
 ---
 
-## Configuration
+## 配置文件
 
-| File | Purpose |
+| 文件 | 用途 |
 |------|---------|
-| `Examples/RGB-D/TUM*.yaml` | Camera intrinsics, ORB parameters, viewer settings |
-| `config/dense_mapping_config.yaml` | TSDF dense mapping — voxel size, depth range, filtering |
-| `config/coco.names` | YOLO class names for dynamic-object filtering |
+| `Examples/RGB-D/TUM*.yaml` | 相机内参、ORB 参数、可视化设置 |
+| `config/dense_mapping_config.yaml` | TSDF 稠密建图 — 体素大小、深度范围、滤波 |
+| `config/coco.names` | 用于动态目标过滤的 YOLO 类别名称 |
 
-Key parameters in `dense_mapping_config.yaml`:
+`dense_mapping_config.yaml` 关键参数：
 
 ```yaml
-DenseMapping.voxel_resolution: 0.005       # 5 mm voxels (smaller = more detail but slower)
-DenseMapping.max_depth: 5.0                # max sensor depth in metres
-DenseMapping.enable_dynamic_filtering: 1   # 1 = use YOLO+SAM2 mask to skip dynamic points
-DenseMapping.enable_voxelization: 0        # 0 = raw point cloud, 1 = TSDF voxel fusion
+DenseMapping.voxel_resolution: 0.005       # 5mm 体素（越小细节越丰富，但速度越慢）
+DenseMapping.max_depth: 5.0                # 传感器最大深度（米）
+DenseMapping.enable_dynamic_filtering: 1   # 1 = 使用 YOLO+SAM2 掩码过滤动态点
+DenseMapping.enable_voxelization: 0        # 0 = 原始点云，1 = TSDF 体素融合
 ```
 
 ---
 
-## Outputs
+## 输出结果
 
-After shutdown (click **Save & Quit** in the viewer, or Ctrl+C):
+程序退出后（点击可视化界面中的 **Save & Quit**，或按 Ctrl+C）：
 
-| File | Content |
+| 文件 | 内容 |
 |------|---------|
-| `CameraTrajectory.txt` | Full camera trajectory (TUM format) |
-| `KeyFrameTrajectory.txt` | Keyframe-only trajectory (TUM format) |
-| `pcd/*.pcd` | Dense point cloud (if dense mapping enabled) |
+| `CameraTrajectory.txt` | 完整相机轨迹（TUM 格式） |
+| `KeyFrameTrajectory.txt` | 仅关键帧轨迹（TUM 格式） |
+| `pcd/*.pcd` | 稠密点云（启用稠密建图时生成） |
 
-Evaluate against ground truth:
+与真值轨迹进行评估：
 ```bash
 python3 evaluation/evaluate_ate.py \
     dataset/rgbd_dataset_freiburg3_walking_xyz/groundtruth.txt \
@@ -165,28 +165,28 @@ python3 evaluation/evaluate_ate.py \
 
 ---
 
-## Viewer Layout
+## 可视化界面布局
 
-The Pangolin viewer uses a split layout:
+Pangolin 可视化界面采用分栏布局：
 
 ```
 ┌──────────┬──────────────────────────┬────────────┐
-│  Control │     3D Map View          │  Stats     │
-│  Panel   │  (keyframes, map points  │  (state,   │
-│  220 px  │   camera trajectory)     │   KFs, MPs)│
+│  控制面板  │       3D 地图视图          │   统计信息  │
+│  220 px  │  （关键帧、地图点、相机轨迹）  │ （状态、KF、│
+│          │                          │    MP 数量）│
 │          ├──────────────────────────┴────────────┤
-│          │  Current Frame (embedded, no popup)   │
+│          │       当前帧（嵌入显示，无弹窗）          │
 └──────────┴───────────────────────────────────────┘
 ```
 
-Controls in the left panel:
+左侧面板控件说明：
 
-| Button | Effect |
+| 按钮 | 功能 |
 |--------|--------|
-| Follow Camera | Lock 3D view to current camera pose |
-| Camera View / Top View | Switch between ego and top-down perspective |
-| Show Points / KeyFrames / Graphs | Toggle map element visibility |
-| Localize Only | Disable map updates (relocalization only) |
-| Step-by-Step | Pause tracking; advance one frame at a time |
-| Reset Map | Discard current map and restart |
-| Save & Quit | Save trajectories and shut down cleanly |
+| Follow Camera | 将 3D 视图锁定到当前相机位姿 |
+| Camera View / Top View | 切换第一人称视角与俯视视角 |
+| Show Points / KeyFrames / Graphs | 切换地图元素的显示/隐藏 |
+| Localize Only | 禁止地图更新（仅重定位模式） |
+| Step-by-Step | 暂停跟踪，逐帧推进 |
+| Reset Map | 丢弃当前地图并重新启动 |
+| Save & Quit | 保存轨迹并正常退出 |
