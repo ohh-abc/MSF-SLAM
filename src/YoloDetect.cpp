@@ -19,6 +19,8 @@ YoloDetection::YoloDetection(const std::string& model_path, bool use_gpu, const 
         try {
             OrtTensorRTProviderOptions trt_options{};
             trt_options.device_id = 0;
+            trt_options.trt_max_partition_iterations = 1000;  // must be > 0
+            trt_options.trt_min_subgraph_size = 1;            // must be > 0
             trt_options.trt_max_workspace_size = 1ULL << 30;  // 1GB workspace
             trt_options.trt_fp16_enable = 1;  // 启用 FP16 加速
             trt_options.trt_engine_cache_enable = 1;  // 缓存 TRT 引擎

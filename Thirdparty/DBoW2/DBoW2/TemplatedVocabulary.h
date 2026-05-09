@@ -1469,47 +1469,53 @@ void TemplatedVocabulary<TDescriptor,F>::saveToBinaryFile(const std::string &fil
     if (!ofs.is_open()) {
         throw std::runtime_error("Could not open file " + filename);
     }
-    
+
     // 写入基本参数
     ofs.write((char*)&m_k, sizeof(m_k));
     ofs.write((char*)&m_L, sizeof(m_L));
     ofs.write((char*)&m_scoring, sizeof(m_scoring));
     ofs.write((char*)&m_weighting, sizeof(m_weighting));
-    
+
     // 写入节点数量
     uint32_t nodes_size = static_cast<uint32_t>(m_nodes.size());
     ofs.write((char*)&nodes_size, sizeof(nodes_size));
-    
-    // 写入每个节点
+
+    // 每个节点的二进制布局（与 loadFromBinaryFile 严格对应）：
+    //   parent(4) + leaf(1) + padding(3) + desc(32) + weight(4) + word_id(4) + children_count(4) = 48 bytes
+    const uint32_t NODE_SIZE = 48;
+    char buf[NODE_SIZE];
+
     for (const auto& node : m_nodes) {
-        // 写入parent
-        ofs.write((char*)&node.parent, sizeof(node.parent));
-        
-        // 写入is_leaf
+        memset(buf, 0, NODE_SIZE);
+
+        // parent (4 bytes)
+        memcpy(buf, &node.parent, 4);
+
+        // is_leaf (1 byte) + padding (3 bytes)
         bool is_leaf = node.isLeaf();
-        ofs.write((char*)&is_leaf, sizeof(is_leaf));
-        
-        // 写入descriptor（32字节，ORB描述子）
-        if (node.descriptor.rows > 0) {
-            ofs.write((char*)node.descriptor.data, node.descriptor.rows * node.descriptor.cols);
+        memcpy(buf + 4, &is_leaf, 1);
+
+        // descriptor (32 bytes, 仅叶子节点有效)
+        if (node.descriptor.rows > 0 && node.descriptor.cols > 0) {
+            memcpy(buf + 8, node.descriptor.data, 32);
         }
-        
-        // 写入weight
-        ofs.write((char*)&node.weight, sizeof(node.weight));
-        
-        // 写入word_id
-        ofs.write((char*)&node.word_id, sizeof(node.word_id));
-        
-        // 写入children数量
-        uint32_t children_size = static_cast<uint32_t>(node.children.size());
-        ofs.write((char*)&children_size, sizeof(children_size));
-        
-        // 写入children
-        if (children_size > 0) {
-            ofs.write((char*)node.children.data(), children_size * sizeof(NodeId));
+
+        // weight (4 bytes)
+        memcpy(buf + 40, &node.weight, 4);
+
+        // word_id (4 bytes)
+        memcpy(buf + 44, &node.word_id, 4);
+
+        ofs.write(buf, NODE_SIZE);
+
+        // children 单独追加（变长，末尾写入）
+        uint32_t children_count = static_cast<uint32_t>(node.children.size());
+        ofs.write((char*)&children_count, sizeof(children_count));
+        if (children_count > 0) {
+            ofs.write((char*)node.children.data(), children_count * sizeof(NodeId));
         }
     }
-    
+
     ofs.close();
 }
 
@@ -1520,72 +1526,78 @@ bool TemplatedVocabulary<TDescriptor,F>::loadFromBinaryFile(const std::string &f
     if (!ifs.is_open()) {
         return false;
     }
-    
-    // 读取基本参数
+
     ifs.read((char*)&m_k, sizeof(m_k));
     ifs.read((char*)&m_L, sizeof(m_L));
     ifs.read((char*)&m_scoring, sizeof(m_scoring));
     ifs.read((char*)&m_weighting, sizeof(m_weighting));
-    
-    // 读取节点数量
+
     uint32_t nodes_size;
     ifs.read((char*)&nodes_size, sizeof(nodes_size));
-    
-    // 预分配空间
+    if (!ifs.good()) return false;
+
+    createScoringObject();
+
+    // ── Pass 1: scan to count leaves and total children bytes ───────────────
+    uint64_t total_child_bytes = 0;
+    uint32_t leaf_count = 0;
+    char node_head[48];
+    ifs.seekg(20, std::ios::beg);
+    for (uint32_t i = 0; i < nodes_size; ++i) {
+        ifs.read(node_head, 48);
+        if (node_head[4]) ++leaf_count;
+        uint32_t nchild = *(uint32_t*)(node_head + 40);
+        total_child_bytes += nchild * sizeof(NodeId);
+        ifs.ignore(nchild * sizeof(NodeId));
+    }
+
+    // ── Pass 2: load into structures ─────────────────────────────────────────
+    // Use incremental m_nodes growth (mirrors text-loader approach) to avoid
+    // the massive all-at-once resize of the old binary loader
     m_nodes.clear();
-    m_nodes.resize(nodes_size);
+    m_nodes.reserve(nodes_size + 1);
+    m_nodes.resize(1);
+    m_nodes[0].id = 0;
+
     m_words.clear();
-    m_words.reserve(nodes_size / 10);  // 预留空间，避免频繁扩容
-    
-    // 批量读取以提升性能
-    const int BATCH_SIZE = 10000;
-    for (uint32_t batch_start = 0; batch_start < nodes_size; batch_start += BATCH_SIZE) {
-        uint32_t batch_end = std::min(batch_start + BATCH_SIZE, nodes_size);
-        
-        for (uint32_t i = batch_start; i < batch_end; i++) {
-            Node& node = m_nodes[i];
-            node.id = i;
-            
-            // 读取parent
-            ifs.read((char*)&node.parent, sizeof(node.parent));
-            
-            // 读取is_leaf
-            bool is_leaf;
-            ifs.read((char*)&is_leaf, sizeof(is_leaf));
-            
-            // 读取descriptor（连续内存，安全）
-            node.descriptor = cv::Mat(1, 32, CV_8U).clone();
-            ifs.read((char*)node.descriptor.data, 32);
-            
-            // 读取weight
-            ifs.read((char*)&node.weight, sizeof(node.weight));
-            
-            // 读取word_id
-            ifs.read((char*)&node.word_id, sizeof(node.word_id));
-            
-            // 读取children
-            uint32_t children_size;
-            ifs.read((char*)&children_size, sizeof(children_size));
-            if (children_size > 0) {
-                node.children.resize(children_size);
-                ifs.read((char*)node.children.data(), children_size * sizeof(NodeId));
-            }
-            
-            // 如果是叶子节点，添加到words
-            if (is_leaf) {
-                m_words.push_back(&node);
-            }
+    m_words.reserve(leaf_count);
+
+    ifs.seekg(20, std::ios::beg);
+
+    for (uint32_t i = 0; i < nodes_size; ++i) {
+        uint32_t nid = m_nodes.size();
+        m_nodes.resize(nid + 1);
+        Node& node = m_nodes[nid];
+        node.id = nid;
+
+        ifs.read(node_head, 48);
+        node.parent = *(NodeId*)(node_head + 0);
+        bool is_leaf = node_head[4] != 0;
+
+        // Descriptor: only clone for leaves (~97K allocations, not ~1M)
+        if (is_leaf) {
+            node.descriptor = cv::Mat(1, 32, CV_8U);
+            memcpy(node.descriptor.data, node_head + 8, 32);
+            m_words.push_back(&node);
+        }
+
+        node.weight = *(WordValue*)(node_head + 40);
+        node.word_id = *(WordId*)(node_head + 44);
+
+        uint32_t nchild = *(uint32_t*)(node_head + 40);
+        if (nchild > 0) {
+            node.children.resize(nchild);
+            ifs.read((char*)node.children.data(), nchild * sizeof(NodeId));
         }
     }
-    
+
     ifs.close();
-    
-    // 完整性检查
+
     if (m_words.empty() || m_nodes.empty()) {
-        std::cerr << "警告: 二进制词典加载后数据为空!" << std::endl;
+        std::cerr << "Warning: Binary vocabulary loaded but data is empty!" << std::endl;
         return false;
     }
-    
+
     return true;
 }
 

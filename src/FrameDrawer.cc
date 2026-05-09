@@ -425,7 +425,11 @@ void FrameDrawer::DrawTextInfo(cv::Mat &im, int nState, cv::Mat &imText)
 void FrameDrawer::Update(Tracking *pTracker)
 {
     unique_lock<mutex> lock(mMutex);
-    pTracker->mImGray.copyTo(mIm);
+    // 使用原始 BGR 彩色图（mCurrentRGB）作为显示底图，保持真实颜色
+    if (!pTracker->mCurrentRGB.empty())
+        pTracker->mCurrentRGB.copyTo(mIm);
+    else
+        pTracker->mImGray.copyTo(mIm);
     mvCurrentKeys=pTracker->mCurrentFrame.mvKeys;
     mThDepth = pTracker->mCurrentFrame.mThDepth;
     mvCurrentDepth = pTracker->mCurrentFrame.mvDepth;

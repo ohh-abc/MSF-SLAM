@@ -358,3 +358,17 @@ if(realsense2_FOUND)
             Examples/Calibration/recorder_realsense_T265.cc)
     target_link_libraries(recorder_realsense_T265 ${PROJECT_NAME})
 endif()
+
+# ── Vocabulary converter tool ──────────────────────────────────────────────
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/tools)
+add_executable(convert_voc_to_binary
+        tools/convert_voc_to_binary.cpp)
+target_link_libraries(convert_voc_to_binary
+        ${OpenCV_LIBS}
+        ${PROJECT_SOURCE_DIR}/Thirdparty/DBoW2/lib/libDBoW2.so)
+
+add_executable(test_binary_load
+        tools/test_binary_load.cpp)
+target_link_libraries(test_binary_load
+        ${OpenCV_LIBS}
+        ${PROJECT_SOURCE_DIR}/Thirdparty/DBoW2/lib/libDBoW2.so)

@@ -39,6 +39,7 @@
 
 #include "GeometricCamera.h"
 
+#include <atomic>
 #include <mutex>
 #include <unordered_set>
 #include "SAM2Detector.h"
@@ -141,6 +142,7 @@ public:
     Frame mLastFrame;
 
     cv::Mat mImGray;
+    cv::Mat mCurrentRGB;  // 原始 BGR 彩色图（供 FrameDrawer 显示用）
     cv::Mat mLastGrayImage; // 上一帧灰度图（用于光流检测）
 
     // Visualization for dynamic points
@@ -198,6 +200,31 @@ public:
     vector<double> vdNewKF_ms;
     vector<double> vdTrackTotal_ms;
 #endif
+
+    // ===== 实时性分析：单帧耗时统计 =====
+    struct FrameTimingData {
+        long long  frame_id        = 0;
+        double     timestamp       = 0.0;
+        double     sam2_detect_ms  = 0.0;   // YOLO + SAM2 检测
+        double     orb_extract_ms  = 0.0;   // ORB 特征提取
+        double     lk_optflow_ms   = 0.0;   // LK 光流过滤
+        double     imu_preint_ms   = 0.0;   // IMU 预积分
+        double     pose_pred_ms    = 0.0;   // 位姿预测（运动模型/参考帧/重定位）
+        double     track_lmap_ms   = 0.0;   // 局部地图跟踪
+        double     new_kf_ms       = 0.0;   // 关键帧创建判断
+        double     total_ms        = 0.0;   // 单帧总耗时
+        std::string track_method   = "";    // 位姿预测方式
+        bool        is_keyframe    = false; // 是否创建了关键帧
+    };
+
+    void SaveTimingJson(const std::string& filePath, const std::string& datasetName = "",
+                        double denseStorageMs = 0.0, double denseReconMs = 0.0, int denseKFCount = 0);
+
+    std::vector<FrameTimingData> mvFrameTimings;
+    FrameTimingData mCurrentFrameTiming; // 当前帧计时（跨 GrabImage 和 Track 累积）
+
+    // 跟踪线程吞吐量 FPS（指数滑动平均，线程安全只读）
+    std::atomic<double> mTrackFps{0.0};
 
 protected:
 
@@ -297,7 +324,6 @@ protected:
     SAM2Detector* mpDetector;
     
     // 稠密地图构建：保存当前帧RGB和Depth（用于关键帧点云生成）
-    cv::Mat mCurrentRGB;
     cv::Mat mCurrentDepth;
     
     // 深度计算函数（新增）

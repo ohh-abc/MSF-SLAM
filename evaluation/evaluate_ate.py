@@ -1,6 +1,4 @@
-# Modified by Raul Mur-Artal
-# Automatically compute the optimal scale factor for monocular VO/SLAM.
-
+#!/usr/bin/env python3
 # Software License Agreement (BSD License)
 #
 # Copyright (c) 2013, Juergen Sturm, TUM
@@ -26,253 +24,343 @@
 # FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
 # COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
 # INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
-# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES,
 # LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 # CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
 # LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
 # ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
-#
-# Requirements: 
-# sudo apt-get install python-argparse
 
 """
-This script computes the absolute trajectory error from the ground truth
+This script computes the absolute trajectory error (ATE) from the ground truth
 trajectory and the estimated trajectory.
+
+It aligns the two trajectories using Horn's closed-form method (rigid body
+transformation: rotation + translation only, no scale), then computes the
+translational RMSE / mean / median / std / min / max.
+
+Use this for RGB-D SLAM where scale is known.  For monocular SLAM, use
+evaluate_ate_scale.py which also estimates a scale factor.
 """
 
 import sys
 import numpy
 import argparse
-import associate
+import os
 
-def align(model,data):
-    """Align two trajectories using the method of Horn (closed-form).
-    
+try:
+    import associate
+except ImportError:
+    sys.stderr.write("ERROR: associate.py must be in the same directory.\n")
+    sys.exit(1)
+
+
+def align(model, data):
+    """
+    Align two trajectories using the method of Horn (closed-form, rigid body).
+
     Input:
-    model -- first trajectory (3xn)
-    data -- second trajectory (3xn)
-    
+        model -- first trajectory (3 x N), used as reference
+        data  -- second trajectory (3 x N), will be transformed to align with model
+
     Output:
-    rot -- rotation matrix (3x3)
-    trans -- translation vector (3x1)
-    trans_error -- translational error per point (1xn)
+        rot       -- rotation matrix (3 x 3)
+        trans     -- translation vector (3 x 1)
+        trans_error -- translational error per point (1 x N, in metres)
     """
+    numpy.set_printoptions(precision=6, suppress=True)
 
+    model_zerocentered = model - model.mean(axis=1, keepdims=True)
+    data_zerocentered = data - data.mean(axis=1, keepdims=True)
 
-    numpy.set_printoptions(precision=3,suppress=True)
-    model_zerocentered = model - model.mean(1)
-    data_zerocentered = data - data.mean(1)
-    
-    W = numpy.zeros( (3,3) )
-    for column in range(model.shape[1]):
-        W += numpy.outer(model_zerocentered[:,column],data_zerocentered[:,column])
-    U,d,Vh = numpy.linalg.linalg.svd(W.transpose())
-    S = numpy.matrix(numpy.identity( 3 ))
-    if(numpy.linalg.det(U) * numpy.linalg.det(Vh)<0):
-        S[2,2] = -1
-    rot = U*S*Vh
+    # Cross-covariance matrix
+    W = model_zerocentered @ data_zerocentered.T
 
-    rotmodel = rot*model_zerocentered
-    dots = 0.0
-    norms = 0.0
+    U, _, Vh = numpy.linalg.svd(W)
+    S = numpy.eye(3)
+    if numpy.linalg.det(U) * numpy.linalg.det(Vh) < 0:
+        S[2, 2] = -1
+    rot = U @ S @ Vh
 
-    for column in range(data_zerocentered.shape[1]):
-        dots += numpy.dot(data_zerocentered[:,column].transpose(),rotmodel[:,column])
-        normi = numpy.linalg.norm(model_zerocentered[:,column])
-        norms += normi*normi
+    # Translation: bring centroids into register
+    trans = data.mean(axis=1, keepdims=True) - rot @ model.mean(axis=1, keepdims=True)
 
-    s = numpy.asarray(dots/norms).item()    
-    
-    transGT = data.mean(1) - s*rot * model.mean(1)
-    trans = data.mean(1) - rot * model.mean(1)
+    # Aligned estimated trajectory
+    model_aligned = rot @ model + trans
 
-    model_alignedGT = s*rot * model + transGT
-    model_aligned = rot * model + trans
-
-    alignment_errorGT = model_alignedGT - data
+    # Per-point error
     alignment_error = model_aligned - data
+    trans_error = numpy.sqrt(numpy.sum(alignment_error ** 2, axis=0))
 
-    trans_errorGT = numpy.sqrt(numpy.sum(numpy.multiply(alignment_errorGT,alignment_errorGT),0)).A[0]
-    trans_error = numpy.sqrt(numpy.sum(numpy.multiply(alignment_error,alignment_error),0)).A[0]
-        
-    return rot,transGT,trans_errorGT,trans,trans_error, s
+    return rot, trans, trans_error
 
-def plot_traj(ax,stamps,traj,style,color,label):
+
+def plot_traj_2d(ax, stamps, traj, style, color, label):
     """
-    Plot a 3D trajectory using matplotlib. 
-    
-    Input:
-    ax -- the plot (must be 3D)
-    stamps -- time stamps (1xn)
-    traj -- trajectory (3xn)
-    style -- line style
-    color -- line color
-    label -- plot legend
-    
+    Plot a 2D top-down (X-Y) trajectory using matplotlib.
+    Handles trajectory discontinuities by starting a new segment.
     """
-    stamps.sort()
-    interval = numpy.median([s-t for s,t in zip(stamps[1:],stamps[:-1])])
-    x = []
-    y = []
-    z = []
+    stamps = sorted(stamps)
+    interval = numpy.median([s - t for s, t in zip(stamps[1:], stamps[:-1])])
+
+    x, y = [], []
     last = stamps[0]
-    for i in range(len(stamps)):
-        if stamps[i]-last < 2*interval:
+    for i, stamp in enumerate(stamps):
+        if stamp - last < 2 * interval:
             x.append(traj[i][0])
             y.append(traj[i][1])
-            z.append(traj[i][2])
-        elif len(x)>0:
-            ax.plot(x,y,z,style,color=color,label=label)
-            label=""
-            x=[]
-            y=[]
-            z=[]
-        last= stamps[i]
-    if len(x)>0:
-        ax.plot(x,y,z,style,color=color,label=label)
-            
+        else:
+            if x:
+                ax.plot(x, y, style, color=color, label=label)
+                label = ""
+            x, y = [traj[i][0]], [traj[i][1]]
+        last = stamp
+    if x:
+        ax.plot(x, y, style, color=color, label=label)
 
-if __name__=="__main__":
-    # parse command line
-    parser = argparse.ArgumentParser(description='''
-    This script computes the absolute trajectory error from the ground truth trajectory and the estimated trajectory. 
-    ''')
-    parser.add_argument('first_file', help='ground truth trajectory (format: timestamp tx ty tz qx qy qz qw)')
-    parser.add_argument('second_file', help='estimated trajectory (format: timestamp tx ty tz qx qy qz qw)')
-    parser.add_argument('--offset', help='time offset added to the timestamps of the second file (default: 0.0)',default=0.0)
-    parser.add_argument('--scale', help='scaling factor for the second trajectory (default: 1.0)',default=1.0)
-    parser.add_argument('--max_difference', help='maximally allowed time difference for matching entries (default: 0.02 seconds)',default=0.02)
-    parser.add_argument('--save', help='save aligned second trajectory to disk (format: stamp2 x2 y2 z2)')
-    parser.add_argument('--save_associations', help='save associated first and aligned second trajectory to disk (format: stamp1 x1 y1 z1 stamp2 x2 y2 z2)')
-    parser.add_argument('--plot', help='plot the first and the aligned second trajectory to an image (format: png)')
-    parser.add_argument('--verbose', help='print all evaluation data (otherwise, only the RMSE absolute translational error in meters after alignment will be printed)', action='store_true')
-    parser.add_argument('--verbose2', help='print scale eror and RMSE absolute translational error in meters after alignment with and without scale correction', action='store_true')
+
+def plot_traj_3d(ax, stamps, traj, style, color, label):
+    """
+    Plot a 3D trajectory using matplotlib.
+    Handles trajectory discontinuities by starting a new segment.
+    """
+    stamps = sorted(stamps)
+    interval = numpy.median([s - t for s, t in zip(stamps[1:], stamps[:-1])])
+
+    xs, ys, zs = [], [], []
+    last = stamps[0]
+    for i, stamp in enumerate(stamps):
+        if stamp - last < 2 * interval:
+            xs.append(traj[i][0])
+            ys.append(traj[i][1])
+            zs.append(traj[i][2])
+        else:
+            if xs:
+                ax.plot(xs, ys, zs, style, color=color, label=label)
+                label = ""
+            xs, ys, zs = [traj[i][0]], [traj[i][1]], [traj[i][2]]
+        last = stamp
+    if xs:
+        ax.plot(xs, ys, zs, style, color=color, label=label)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Compute the Absolute Trajectory Error (ATE) between two trajectories."
+    )
+    parser.add_argument(
+        "first_file",
+        help="ground truth trajectory (format: timestamp tx ty tz qx qy qz qw)",
+    )
+    parser.add_argument(
+        "second_file",
+        help="estimated trajectory (format: timestamp tx ty tz qx qy qz qw)",
+    )
+    parser.add_argument(
+        "--offset",
+        help="time offset added to the timestamps of the second file (default: 0.0)",
+        default=0.0,
+        type=float,
+    )
+    parser.add_argument(
+        "--scale",
+        help="scaling factor for the second trajectory (default: 1.0)",
+        default=1.0,
+        type=float,
+    )
+    parser.add_argument(
+        "--max_difference",
+        help="maximally allowed time difference for matching entries (default: 0.02 s)",
+        default=0.02,
+        type=float,
+    )
+    parser.add_argument(
+        "--save",
+        help="save aligned second trajectory (stamp x y z) to a text file",
+        metavar="FILE",
+    )
+    parser.add_argument(
+        "--save_associations",
+        help="save associated pose pairs (stamp1 x1 y1 z1 stamp2 x2 y2 z2) to a text file",
+        metavar="FILE",
+    )
+    parser.add_argument(
+        "--plot",
+        help="save trajectory plots to FILE_2d.png and FILE_3d.png",
+        metavar="FILE_BASE",
+    )
+    parser.add_argument(
+        "--verbose",
+        help="print all statistics (RMSE, mean, median, std, min, max)",
+        action="store_true",
+    )
     args = parser.parse_args()
 
-    first_list = associate.read_file_list(args.first_file, False)
-    second_list = associate.read_file_list(args.second_file, False)
+    # Load trajectories
+    first_list = associate.read_file_list(args.first_file)
+    second_list = associate.read_file_list(args.second_file)
 
-    matches = associate.associate(first_list, second_list,float(args.offset),float(args.max_difference))    
-    if len(matches)<2:
-        sys.exit("Couldn't find matching timestamp pairs between groundtruth and estimated trajectory! Did you choose the correct sequence?")
-    first_xyz = numpy.matrix([[float(value) for value in first_list[a][0:3]] for a,b in matches]).transpose()
-    second_xyz = numpy.matrix([[float(value)*float(args.scale) for value in second_list[b][0:3]] for a,b in matches]).transpose()
-    dictionary_items = second_list.items()
-    sorted_second_list = sorted(dictionary_items)
+    if not first_list or not second_list:
+        sys.exit("Error: failed to load trajectory files.")
 
-    second_xyz_full = numpy.matrix([[float(value)*float(args.scale) for value in sorted_second_list[i][1][0:3]] for i in range(len(sorted_second_list))]).transpose() # sorted_second_list.keys()]).transpose()
-    rot,transGT,trans_errorGT,trans,trans_error, scale = align(second_xyz,first_xyz)
-    
-    second_xyz_aligned = scale * rot * second_xyz + trans
-    second_xyz_notscaled = rot * second_xyz + trans
-    second_xyz_notscaled_full = rot * second_xyz_full + trans
-    first_stamps = list(first_list.keys())
-    first_stamps.sort()
-    first_xyz_full = numpy.matrix([[float(value) for value in first_list[b][0:3]] for b in first_stamps]).transpose()
-    
-    second_stamps = list(second_list.keys())
-    second_stamps.sort()
-    second_xyz_full = numpy.matrix([[float(value)*float(args.scale) for value in second_list[b][0:3]] for b in second_stamps]).transpose()
-    second_xyz_full_aligned = scale * rot * second_xyz_full + trans
-    
+    # Associate by timestamp
+    matches = associate.associate(
+        first_list, second_list, args.offset, args.max_difference
+    )
+    if len(matches) < 2:
+        sys.exit(
+            "Couldn't find matching timestamp pairs between groundtruth and "
+            "estimated trajectory! Did you choose the correct sequence?"
+        )
+
+    # Extract matched XYZ positions
+    first_xyz = numpy.array(
+        [[float(v) for v in first_list[a][0:3]] for a, _ in matches]
+    ).T  # (3, N)
+    second_xyz = numpy.array(
+        [[float(v) * args.scale for v in second_list[b][0:3]] for _, b in matches]
+    ).T  # (3, N)
+
+    # Align: rigid body transformation only (no scale for RGB-D)
+    rot, trans, trans_error = align(second_xyz, first_xyz)
+
+    # Full aligned second trajectory (all timestamps in second_list)
+    second_stamps = sorted(second_list.keys())
+    second_xyz_full = numpy.array(
+        [[float(v) * args.scale for v in second_list[s][0:3]] for s in second_stamps]
+    ).T
+    second_xyz_full_aligned = rot @ second_xyz_full + trans
+
+    # For --save: full aligned second trajectory
+    second_xyz_aligned = rot @ second_xyz + trans
+
+    # For --save_associations: aligned matched pairs
+    first_stamps_associated = [a for a, _ in matches]
+
+    # Compute statistics
+    rmse = numpy.sqrt(numpy.mean(trans_error ** 2))
+    mean_err = numpy.mean(trans_error)
+    median_err = numpy.median(trans_error)
+    std_err = numpy.std(trans_error)
+    min_err = numpy.min(trans_error)
+    max_err = numpy.max(trans_error)
+    max_idx = int(numpy.argmax(trans_error))
+
     if args.verbose:
-        print("compared_pose_pairs %d pairs"%(len(trans_error)))
-
-        print("absolute_translational_error.rmse %f m"%numpy.sqrt(numpy.dot(trans_error,trans_error) / len(trans_error)))
-        print("absolute_translational_error.mean %f m"%numpy.mean(trans_error))
-        print("absolute_translational_error.median %f m"%numpy.median(trans_error))
-        print("absolute_translational_error.std %f m"%numpy.std(trans_error))
-        print("absolute_translational_error.min %f m"%numpy.min(trans_error))
-        print("absolute_translational_error.max %f m"%numpy.max(trans_error))
-        print("max idx: %i" %numpy.argmax(trans_error))
+        print("compared_pose_pairs %d pairs" % len(trans_error))
+        print("absolute_translational_error.rmse %f m" % rmse)
+        print("absolute_translational_error.mean %f m" % mean_err)
+        print("absolute_translational_error.median %f m" % median_err)
+        print("absolute_translational_error.std %f m" % std_err)
+        print("absolute_translational_error.min %f m" % min_err)
+        print("absolute_translational_error.max %f m" % max_err)
+        print("max_index %d" % max_idx)
     else:
-        # print("%f, %f " % (numpy.sqrt(numpy.dot(trans_error,trans_error) / len(trans_error)),  scale))
-        # print("%f,%f" % (numpy.sqrt(numpy.dot(trans_error,trans_error) / len(trans_error)),  scale))
-        print("%f,%f,%f" % (numpy.sqrt(numpy.dot(trans_error,trans_error) / len(trans_error)), scale, numpy.sqrt(numpy.dot(trans_errorGT,trans_errorGT) / len(trans_errorGT))))
-        # print("%f" % len(trans_error))
-    if args.verbose2:
-        print("compared_pose_pairs %d pairs"%(len(trans_error)))
-        print("absolute_translational_error.rmse %f m"%numpy.sqrt(numpy.dot(trans_error,trans_error) / len(trans_error)))
-        print("absolute_translational_errorGT.rmse %f m"%numpy.sqrt(numpy.dot(trans_errorGT,trans_errorGT) / len(trans_errorGT)))
+        # Default output: RMSE only
+        print("%.6f" % rmse)
 
-    if args.save_associations:
-        file = open(args.save_associations,"w")
-        file.write("\n".join(["%f %f %f %f %f %f %f %f"%(a,x1,y1,z1,b,x2,y2,z2) for (a,b),(x1,y1,z1),(x2,y2,z2) in zip(matches,first_xyz.transpose().A,second_xyz_aligned.transpose().A)]))
-        file.close()
-        
+    # Save aligned trajectory
     if args.save:
-        file = open(args.save,"w")
-        file.write("\n".join(["%f "%stamp+" ".join(["%f"%d for d in line]) for stamp,line in zip(second_stamps,second_xyz_notscaled_full.transpose().A)]))
-        file.close()
+        lines = [
+            "%.6f %.6f %.6f %.6f" % (stamp, x, y, z)
+            for stamp, (x, y, z) in zip(second_stamps, second_xyz_full_aligned.T)
+        ]
+        with open(args.save, "w") as f:
+            f.write("\n".join(lines) + "\n")
 
+    # Save associated pairs
+    if args.save_associations:
+        lines = [
+            "%.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f"
+            % (a, x1, y1, z1, b, x2, y2, z2)
+            for (a, b), (x1, y1, z1), (x2, y2, z2) in zip(
+                matches,
+                first_xyz.T,
+                second_xyz_aligned.T,
+            )
+        ]
+        with open(args.save_associations, "w") as f:
+            f.write("\n".join(lines) + "\n")
+
+    # Plotting
     if args.plot:
         import matplotlib
-        matplotlib.use('Agg')
+        matplotlib.use("Agg")
         import matplotlib.pyplot as plt
         from mpl_toolkits.mplot3d import Axes3D
-        import os
-        
-        # 获取文件名和扩展名
-        plot_base, plot_ext = os.path.splitext(args.plot)
-        plot_3d = f"{plot_base}_3d{plot_ext}"
-        plot_2d = f"{plot_base}_2d{plot_ext}"
-        
-        # ===== 3D 图 =====
-        fig = plt.figure(figsize=(10, 8))
-        ax = fig.add_subplot(111, projection='3d')
-        
-        # Ground truth - 3D
-        plot_traj(ax, first_stamps, first_xyz_full.transpose().A, '-', "black", "ground truth")
-        
-        # Estimated (aligned, without scale correction for RGB-D) - 3D
-        plot_traj(ax, second_stamps, second_xyz_notscaled_full.transpose().A, '-', "blue", "estimated")
-        
-        # Difference lines - 3D
-        label = "difference"
-        for (a,b), (x1,y1,z1), (x2,y2,z2) in zip(matches, first_xyz.transpose().A, second_xyz_notscaled.transpose().A):
-            ax.plot([x1,x2], [y1,y2], [z1,z2], '-', color="red", label=label)
-            label = ""
-            
-        ax.legend(loc='upper left', bbox_to_anchor=(1.05, 1), borderaxespad=0)
-        ax.set_xlabel('x [m]')
-        ax.set_ylabel('y [m]')
-        ax.set_zlabel('z [m]')
-        ax.set_title('Absolute Trajectory Error (ATE) - 3D View')
-        plt.tight_layout()
-        plt.savefig(plot_3d, dpi=150, bbox_inches='tight')
-        plt.close()
-        print(f"\n3D Plot saved to: {plot_3d}")
-        
-        # ===== 2D 图 (X-Y 平面) =====
-        fig2, ax2 = plt.subplots(figsize=(10, 8))
-        
-        # Ground truth - 2D
-        gt_x = [first_xyz_full[0, i] for i in range(first_xyz_full.shape[1])]
-        gt_y = [first_xyz_full[1, i] for i in range(first_xyz_full.shape[1])]
-        ax2.plot(gt_x, gt_y, '-', color="black", label="ground truth", linewidth=2)
-        
-        # Estimated - 2D
-        est_x = [second_xyz_notscaled_full[0, i] for i in range(second_xyz_notscaled_full.shape[1])]
-        est_y = [second_xyz_notscaled_full[1, i] for i in range(second_xyz_notscaled_full.shape[1])]
-        ax2.plot(est_x, est_y, '-', color="blue", label="estimated", linewidth=2)
-        
-        # Difference lines - 2D
-        label = "difference"
-        for (a,b), (x1,y1,z1), (x2,y2,z2) in zip(matches, first_xyz.transpose().A, second_xyz_notscaled.transpose().A):
-            ax2.plot([x1,x2], [y1,y2], '-', color="red", label=label, linewidth=0.5)
-            label = ""
-        
-        ax2.legend(loc='upper left')
-        ax2.set_xlabel('x [m]')
-        ax2.set_ylabel('y [m]')
-        ax2.set_title('Absolute Trajectory Error (ATE) - 2D View (X-Y Plane)')
-        ax2.axis('equal')
-        ax2.grid(True, alpha=0.3)
-        plt.tight_layout()
-        plt.savefig(plot_2d, dpi=150, bbox_inches='tight')
-        plt.close()
-        print(f"2D Plot saved to: {plot_2d}")
 
+        base, ext = os.path.splitext(args.plot)
+        if not ext:
+            ext = ".png"
+        plot_2d_path = base + "_2d" + ext
+        plot_3d_path = base + "_3d" + ext
 
-        
+        first_stamps_all = sorted(first_list.keys())
+        first_xyz_full = numpy.array(
+            [[float(v) for v in first_list[s][0:3]] for s in first_stamps_all]
+        ).T
+
+        # ── 2D top-down (X-Y) ────────────────────────────────────────────────
+        fig2d, ax2d = plt.subplots(figsize=(8, 8))
+        plot_traj_2d(
+            ax2d, first_stamps_all, first_xyz_full.T,
+            "-", "black", "ground truth"
+        )
+        plot_traj_2d(
+            ax2d, second_stamps, second_xyz_full_aligned.T,
+            "-", "blue", "estimated"
+        )
+        # Difference segments
+        label = "error"
+        for (a, _), (x1, y1, z1), (x2, y2, z2) in zip(
+            matches,
+            first_xyz.T,
+            second_xyz_aligned.T,
+        ):
+            ax2d.plot(
+                [x1, x2], [y1, y2], "-", color="red", linewidth=0.6, label=label
+            )
+            label = ""
+        ax2d.legend(loc="upper right")
+        ax2d.set_xlabel("x [m]")
+        ax2d.set_ylabel("y [m]")
+        ax2d.set_title("Absolute Trajectory Error (ATE) — X-Y Plane")
+        ax2d.axis("equal")
+        ax2d.grid(True, alpha=0.3)
+        fig2d.tight_layout()
+        fig2d.savefig(plot_2d_path, dpi=150, bbox_inches="tight")
+        plt.close(fig2d)
+        print("2D plot saved to: " + plot_2d_path)
+
+        # ── 3D view ──────────────────────────────────────────────────────────
+        fig3d = plt.figure(figsize=(10, 8))
+        ax3d = fig3d.add_subplot(111, projection="3d")
+        plot_traj_3d(
+            ax3d, first_stamps_all, first_xyz_full.T,
+            "-", "black", "ground truth"
+        )
+        plot_traj_3d(
+            ax3d, second_stamps, second_xyz_full_aligned.T,
+            "-", "blue", "estimated"
+        )
+        # Error segments
+        label = "error"
+        for (a, _), (x1, y1, z1), (x2, y2, z2) in zip(
+            matches,
+            first_xyz.T,
+            second_xyz_aligned.T,
+        ):
+            ax3d.plot(
+                [x1, x2], [y1, y2], [z1, z2],
+                "-", color="red", linewidth=0.6, label=label
+            )
+            label = ""
+        ax3d.legend(loc="upper left")
+        ax3d.set_xlabel("x [m]")
+        ax3d.set_ylabel("y [m]")
+        ax3d.set_zlabel("z [m]")
+        ax3d.set_title("Absolute Trajectory Error (ATE) — 3D View")
+        fig3d.tight_layout()
+        fig3d.savefig(plot_3d_path, dpi=150, bbox_inches="tight")
+        plt.close(fig3d)
+        print("3D plot saved to: " + plot_3d_path)

@@ -20,6 +20,7 @@
 #include "Viewer.h"
 #include <pangolin/pangolin.h>
 #include <pangolin/display/default_font.h>
+#include <pangolin/gl/gldraw.h>
 #include <filesystem>
 
 #include <mutex>
@@ -237,7 +238,7 @@ void Viewer::Run()
                    pangolin::Attach::Pix(kPanelW), 1.0);
 
     // Placeholder texture — will be resized on first real frame
-    pangolin::GlTexture frameTexture(640, 480, GL_RGB, false, 0, GL_BGR, GL_UNSIGNED_BYTE);
+    pangolin::GlTexture frameTexture(640, 480, GL_RGB, false, 0, GL_RGB, GL_UNSIGNED_BYTE);
 
     pangolin::OpenGlMatrix Twc, Ow;
     Twc.SetIdentity();
@@ -255,20 +256,12 @@ void Viewer::Run()
 
     float trackedImageScale = mpTracker->GetImageScale();
 
-    // Reusable lambda: draw a floor grid (xz plane)
+    // Reusable lambda: draw a floor grid (xz plane, Core-Profile-safe via Pangolin)
     auto DrawGrid = [&]()
     {
-        const float kGridSize  = 10.0f;
-        const float kGridStep  = 0.5f;
-        glLineWidth(0.5f);
-        glColor4f(0.28f, 0.30f, 0.33f, 0.7f);
-        glBegin(GL_LINES);
-        for (float i = -kGridSize; i <= kGridSize; i += kGridStep)
-        {
-            glVertex3f(i, 0, -kGridSize);  glVertex3f(i, 0, kGridSize);
-            glVertex3f(-kGridSize, 0, i);  glVertex3f(kGridSize, 0, i);
-        }
-        glEnd();
+        // glDraw_y0 uses vertex arrays internally, avoids deprecated immediate-mode
+        // (glBegin/glEnd/glColor4f all removed in Core Profile -> GL_INVALID_OPERATION)
+        pangolin::glDraw_y0(0.5f, 20);
     };
 
     std::cout << "Starting the Viewer" << std::endl;
@@ -366,13 +359,14 @@ void Viewer::Run()
             const int ty = d_cam.v.b + d_cam.v.h - 20;
             glDisable(GL_DEPTH_TEST);
             glColor3f(sr, sg, sb);
+            double trackFps = mpTracker->mTrackFps.load(std::memory_order_relaxed);
             pangolin::default_font().Text(
-                "%s  |  Maps:%d  KFs:%d  MPs:%d  |  FPS:%.1f",
+                "%s  |  Maps:%d  KFs:%d  MPs:%d  |  Track FPS:%.1f",
                 stateStr,
                 mpMapDrawer->mpAtlas->CountMaps(),
                 mpMapDrawer->mpAtlas->KeyFramesInMap(),
                 mpMapDrawer->mpAtlas->MapPointsInMap(),
-                viewerFps
+                trackFps
             ).DrawWindow(tx, ty);
             glEnable(GL_DEPTH_TEST);
         }
@@ -425,21 +419,32 @@ void Viewer::Run()
                 }
             }
 
-            // Ensure frame is continuous BGR for upload
+            // Ensure image is CV_8UC3 before uploading to OpenGL.
+            // TUM/other datasets may load PNG as 16-bit (CV_16UC1/CV_16UC3) via
+            // IMREAD_UNCHANGED, which would overflow when interpreted as GL_UNSIGNED_BYTE,
+            // producing blue-cyan artifacts.
             if (!im.isContinuous()) im = im.clone();
-            cv::Mat bgr;
-            if (im.channels() == 1) cv::cvtColor(im, bgr, cv::COLOR_GRAY2BGR);
-            else bgr = im;
+            cv::Mat rgb;
+            if (im.depth() != CV_8U) {
+                im.convertTo(rgb, CV_8UC3);
+            } else if (im.channels() == 1) {
+                cv::cvtColor(im, rgb, cv::COLOR_GRAY2RGB);
+            } else {
+                cv::cvtColor(im, rgb, cv::COLOR_BGR2RGB);
+            }
 
             // Upload to GL texture and render into d_frame pane
-            if (bgr.cols != (int)frameTexture.width ||
-                bgr.rows != (int)frameTexture.height)
+            if (rgb.cols != (int)frameTexture.width ||
+                rgb.rows != (int)frameTexture.height)
             {
-                frameTexture.Reinitialise(bgr.cols, bgr.rows,
+                frameTexture.Reinitialise(rgb.cols, rgb.rows,
                                           GL_RGB, false, 0,
-                                          GL_BGR, GL_UNSIGNED_BYTE);
+                                          GL_RGB, GL_UNSIGNED_BYTE);
             }
-            frameTexture.Upload(bgr.data, GL_BGR, GL_UNSIGNED_BYTE);
+            // Drain any accumulated GL errors (e.g. from Pangolin's own legacy calls)
+            // before Pangolin's CheckGlDieOnError fires inside Upload()
+            while (glGetError() != GL_NO_ERROR) {}
+            frameTexture.Upload(rgb.data, GL_RGB, GL_UNSIGNED_BYTE);
 
             // ActivateAndScissor: sets scissor rect to d_frame bounds + activates viewport
             // Then glClear is bounded to d_frame area only.
@@ -451,7 +456,7 @@ void Viewer::Run()
             {
                 const float fw = (float)d_frame.v.w;
                 const float fh = (float)d_frame.v.h;
-                const float imgAspect = (float)bgr.cols / (float)bgr.rows;
+                const float imgAspect = (float)rgb.cols / (float)rgb.rows;
                 const float paneAspect = fw / fh;
                 int rw, rh, rx, ry;
                 if (imgAspect > paneAspect) {
@@ -462,7 +467,7 @@ void Viewer::Run()
                     rx = ((int)fw - rw) / 2;  ry = 0;
                 }
                 glViewport(d_frame.v.l + rx, d_frame.v.b + ry, rw, rh);
-                glColor3f(1.f, 1.f, 1.f);
+                // glColor3f removed in Core Profile; RenderToViewportFlipY uses its own shader
                 frameTexture.RenderToViewportFlipY();
                 glViewport(d_frame.v.l, d_frame.v.b, d_frame.v.w, d_frame.v.h);
             }

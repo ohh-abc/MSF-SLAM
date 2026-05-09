@@ -25,6 +25,8 @@ SAM2::SAM2(const std::string& encoder_path, const std::string& decoder_path, boo
         try {
             OrtTensorRTProviderOptions trt_options{};
             trt_options.device_id = 0;
+            trt_options.trt_max_partition_iterations = 1000;  // must be > 0
+            trt_options.trt_min_subgraph_size = 1;            // must be > 0
             trt_options.trt_max_workspace_size = 2ULL << 30;  // 2GB workspace (SAM2需要更大)
             trt_options.trt_fp16_enable = 1;  // FP16 加速
             trt_options.trt_engine_cache_enable = 1;  // 缓存引擎（首次运行慢，之后快）

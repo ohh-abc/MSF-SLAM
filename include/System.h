@@ -219,6 +219,14 @@ private:
     // Output directory for saving maps and trajectories
     std::string mOutputDir;
 
+    // Dataset sequence name (from constructor argument)
+    std::string mStrSequence;
+
+    // ===== 稠密建图耗时统计 =====
+    double mDenseStorageMs    = 0.0;   // 所有关键帧存储（AddKeyFrameCloudFiltered）累积耗时
+    double mDenseReconMs      = 0.0;   // 最终重建（RebuildDenseMap+SOR+Save）总耗时
+    int    mDenseKFCount      = 0;     // 写入稠密建图的关键帧数
+
     // ORB vocabulary used for place recognition and feature matching.
     ORBVocabulary* mpVocabulary;
 

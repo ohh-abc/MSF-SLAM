@@ -33,6 +33,7 @@
 #include <boost/archive/xml_iarchive.hpp>
 #include <boost/archive/xml_oarchive.hpp>
 #include <filesystem>
+#include <chrono>
 #include <cstdlib>
 #include "YoloDetect.h"
 
@@ -55,6 +56,7 @@ System::System(const string &strVocFile, const string &strSettingsFile, const eS
     timeinfo = localtime(&rawtime);
     strftime(buffer,sizeof(buffer),"%Y%m%d_%H%M%S",timeinfo);
     mOutputDir = std::string("output/") + buffer + "/";
+    mStrSequence = strSequence;
 
     // Create the directory if it doesn't exist
     std::filesystem::create_directories(mOutputDir);
@@ -128,13 +130,11 @@ System::System(const string &strVocFile, const string &strSettingsFile, const eS
     if(mStrLoadAtlasFromFile.empty())
     {
         //Load ORB Vocabulary
-        cout << endl << "Loading ORB Vocabulary. This could take a while..." << endl;
+        cout << endl << "Loading ORB Vocabulary from text file..." << endl;
 
         mpVocabulary = new ORBVocabulary();
-        bool bVocLoad = false;
-        
-        bVocLoad = mpVocabulary->loadFromTextFile(strVocFile);
-        
+        bool bVocLoad = mpVocabulary->loadFromTextFile(strVocFile);
+
         if(!bVocLoad)
         {
             cerr << "Wrong path to vocabulary. " << endl;
@@ -153,13 +153,11 @@ System::System(const string &strVocFile, const string &strSettingsFile, const eS
     else
     {
         //Load ORB Vocabulary
-        cout << endl << "Loading ORB Vocabulary. This could take a while..." << endl;
+        cout << endl << "Loading ORB Vocabulary from text file..." << endl;
 
         mpVocabulary = new ORBVocabulary();
-        bool bVocLoad = false;
-        
-        bVocLoad = mpVocabulary->loadFromTextFile(strVocFile);
-        
+        bool bVocLoad = mpVocabulary->loadFromTextFile(strVocFile);
+
         if(!bVocLoad)
         {
             cerr << "Wrong path to vocabulary. " << endl;
@@ -648,6 +646,10 @@ void System::Shutdown()
     // ========== 保存稠密地图（在最后，确保不影响轨迹文件生成） ==========
     SaveDenseMapFinal();
 
+    // ========== 保存单帧实时性分析 JSON ==========
+    mpTracker->SaveTimingJson(mOutputDir + "frame_timing.json", mStrSequence,
+                              mDenseStorageMs, mDenseReconMs, mDenseKFCount);
+
 #ifdef REGISTER_TIMES
     mpTracker->PrintTimeStats();
 #endif
@@ -681,7 +683,11 @@ void System::SaveDenseMapFinal()
         if (kf_count > 0) {
             std::string dense_map_file = mOutputDir + "DenseMap_" + std::to_string(std::time(nullptr)) + ".pcd";
             std::cout << "[DenseMapper] 开始使用优化位姿重建并保存稠密地图 (存储关键帧: " << kf_count << ")..." << std::endl;
+            auto t_recon_start = std::chrono::steady_clock::now();
             mpDenseMapper->SaveCloud(dense_map_file);
+            auto t_recon_end = std::chrono::steady_clock::now();
+            mDenseReconMs = std::chrono::duration_cast<std::chrono::duration<double,std::milli>>(t_recon_end - t_recon_start).count();
+            std::cout << "[DenseMapper] 重建耗时: " << mDenseReconMs << " ms" << std::endl;
         } else {
             std::cout << "[DenseMapper] 没有关键帧数据，跳过稠密地图保存" << std::endl;
         }
@@ -1706,7 +1712,11 @@ size_t System::GetDenseMapPointCount()
 void System::AddDenseMapKeyFrame(KeyFrame* pKF, const cv::Mat& rgb, const cv::Mat& depth, const cv::Mat& dynamic_mask)
 {
     if (mbEnableDenseMapping && mpDenseMapper) {
+        auto t0 = std::chrono::steady_clock::now();
         mpDenseMapper->AddKeyFrameCloudFiltered(pKF, rgb, depth, dynamic_mask);
+        auto t1 = std::chrono::steady_clock::now();
+        mDenseStorageMs += std::chrono::duration_cast<std::chrono::duration<double,std::milli>>(t1 - t0).count();
+        mDenseKFCount++;
     }
 }
 
@@ -1734,38 +1744,39 @@ System::~System()
             usleep(1000);
     }
     
-    // 清理指针
-    delete mpLocalMapper;
-    delete mpLoopCloser;
-    delete mpViewer;
-    delete mpFrameDrawer;
-    delete mpMapDrawer;
-    delete mpTracker;
-    delete mpAtlas;
-    delete mpKeyFrameDatabase;
-    delete mpVocabulary;
-    delete mpDetector;
-    delete mpDenseMapper;
-    delete settings_;
-    
-    // 清理线程
-    if(mptLocalMapping)
-    {
-        mptLocalMapping->join();
-        delete mptLocalMapping;
-    }
-    
-    if(mptLoopClosing)
-    {
-        mptLoopClosing->join();
-        delete mptLoopClosing;
-    }
-    
+    // 先 join 所有线程，确保线程函数完全退出后再 delete 对象，避免 use-after-free
     if(mptViewer)
     {
         mptViewer->join();
         delete mptViewer;
+        mptViewer = nullptr;
     }
+    if(mptLocalMapping)
+    {
+        mptLocalMapping->join();
+        delete mptLocalMapping;
+        mptLocalMapping = nullptr;
+    }
+    if(mptLoopClosing)
+    {
+        mptLoopClosing->join();
+        delete mptLoopClosing;
+        mptLoopClosing = nullptr;
+    }
+
+    // 线程全部退出后再清理对象
+    delete mpViewer;
+    delete mpFrameDrawer;
+    delete mpMapDrawer;
+    delete mpLocalMapper;
+    delete mpLoopCloser;
+    delete mpDetector;
+    delete mpDenseMapper;
+    delete mpTracker;
+    delete mpAtlas;
+    delete mpKeyFrameDatabase;
+    delete mpVocabulary;
+    delete settings_;
 }
 
 } //namespace ORB_SLAM

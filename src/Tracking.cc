@@ -30,6 +30,8 @@
 #include "GeometricTools.h"
 
 #include <iostream>
+#include <fstream>
+#include <iomanip>
 
 #include <mutex>
 #include <chrono>
@@ -1602,6 +1604,11 @@ Sophus::SE3f Tracking::GrabImageStereo(const cv::Mat &imRectLeft, const cv::Mat 
 
 Sophus::SE3f Tracking::GrabImageRGBD(const cv::Mat &imRGB,const cv::Mat &imD, const double &timestamp, string filename)
 {
+    // ===== 帧级计时：单帧总耗时起点 =====
+    auto t_frame_start = std::chrono::steady_clock::now();
+    mCurrentFrameTiming = FrameTimingData{};
+    mCurrentFrameTiming.timestamp = timestamp;
+
     mImGray = imRGB;
     cv::Mat imDepth = imD;
     
@@ -1610,36 +1617,19 @@ Sophus::SE3f Tracking::GrabImageRGBD(const cv::Mat &imRGB,const cv::Mat &imD, co
     mCurrentDepth = imD.clone();
 
     // 第一步：基础检测（YOLO+SAM2）- 在Frame创建前进行
-    cv::Mat InputImage = imRGB.clone();
-    static cv::Mat lastGrayImage;
-    static bool hasLastFrame = false;
+    // SAM2内部会自行克隆彩色图，无需在外部提前克隆
+    const cv::Mat& InputImage = imRGB;
     static int lastFeatureCount = 1000;  // 上一帧的特征点数
-    
+
     // Clear visualization points
     mYoloKeyPoints.clear();
     mLKKeyPoints.clear();
     
-    // 保存最终的掩膜用于后续记录被过滤的点
-    cv::Mat savedFinalMask;
-    
-    // 先将当前帧转换为灰度图，供后续LK光流使用
-    cv::Mat currentGray = mImGray.clone();
-    if(currentGray.channels()==3)
-    {
-        if(mbRGB)
-            cvtColor(currentGray,currentGray,cv::COLOR_RGB2GRAY);
-        else
-            cvtColor(currentGray,currentGray,cv::COLOR_BGR2GRAY);
-    }
-    else if(currentGray.channels()==4)
-    {
-        if(mbRGB)
-            cvtColor(currentGray,currentGray,cv::COLOR_RGBA2GRAY);
-        else
-            cvtColor(currentGray,currentGray,cv::COLOR_BGRA2GRAY);
-    }
-    
+    // ===== SAM2 检测计时 =====
+    auto t_sam2_start = std::chrono::steady_clock::now();
     if (mpDetector->DetectAndSegment(InputImage)) {
+        auto t_sam2_end = std::chrono::steady_clock::now();
+        mCurrentFrameTiming.sam2_detect_ms = std::chrono::duration_cast<std::chrono::duration<double,std::milli>>(t_sam2_end - t_sam2_start).count();
         // 成功检测到动态物体
         cv::Mat dynamicMask = mpDetector->GetDynamicMask();
         if (!dynamicMask.empty()) {
@@ -1653,26 +1643,16 @@ Sophus::SE3f Tracking::GrabImageRGBD(const cv::Mat &imRGB,const cv::Mat &imD, co
             // ===== 改进的膨胀策略 =====
             // 对人体边缘进行适当膨胀，确保边界处的特征点被过滤
             // SAM2已经做了5x5膨胀，这里只需要额外的边缘扩展
-            int dilationSize = 8;  // 固定8像素膨胀（覆盖ORB PATCH_SIZE=31的一半）
-            
-            std::cout << "[MASK] Features: " << lastFeatureCount 
-                      << ", using dilation: " << dilationSize << "px" << std::endl;
-            
-            // 应用膨胀
+            constexpr int dilationSize = 8;  // 固定8像素膨胀（覆盖ORB PATCH_SIZE=31的一半）
+
+            // 应用膨胀（静态缓存核，避免每帧重新分配）
             cv::Mat finalMask;
-            int kernelSize = dilationSize * 2 + 1;
-            cv::Mat kernel_dilate = cv::getStructuringElement(cv::MORPH_ELLIPSE, 
-                                                              cv::Size(kernelSize, kernelSize));
+            static const cv::Mat kernel_dilate = cv::getStructuringElement(
+                cv::MORPH_ELLIPSE, cv::Size(dilationSize*2+1, dilationSize*2+1));
             cv::dilate(dynamicMask, finalMask, kernel_dilate);
-            
-            // 注意：蓝色点(mLKKeyPoints)只在后面的LK光流过滤阶段填充
-            // 这里不再提取膨胀区域的特征点，因为它们不是真正被LK判定为动态的点
 
             int finalDynamicPixels = cv::countNonZero(finalMask);
             float finalCoverage = (float)finalDynamicPixels / totalPixels * 100.0f;
-            
-            std::cout << "[MASK] Coverage: " << coverage << "% → " << finalCoverage 
-                      << "% (dilation=" << dilationSize << "px)" << std::endl;
             
             // ===== 改进的安全检查：不完全清除掩膜，而是缩小掩膜 =====
             // 提高阈值到60%，因为Bonn数据集人体占比较大
@@ -1682,41 +1662,29 @@ Sophus::SE3f Tracking::GrabImageRGBD(const cv::Mat &imRGB,const cv::Mat &imD, co
                 // 通过腐蚀缩小掩膜，而不是完全清除
                 int erosionSize = (int)((finalCoverage - maxCoverageThreshold) / 5.0f) + 1;
                 erosionSize = std::min(erosionSize, 15);  // 最大腐蚀15像素
-                cv::Mat kernel_erode = cv::getStructuringElement(cv::MORPH_ELLIPSE, 
+                cv::Mat kernel_erode = cv::getStructuringElement(cv::MORPH_ELLIPSE,
                                                                  cv::Size(erosionSize*2+1, erosionSize*2+1));
                 cv::erode(finalMask, finalMask, kernel_erode);
-                
-                int erodedPixels = cv::countNonZero(finalMask);
-                float erodedCoverage = (float)erodedPixels / totalPixels * 100.0f;
-                
-                std::cout << "[MASK] High coverage " << finalCoverage 
-                          << "% → eroded to " << erodedCoverage 
-                          << "% (erosion=" << erosionSize << "px)" << std::endl;
             }
-            
+
             // 特征点极少时的额外保护：只过滤核心区域
             if (lastFeatureCount < 100 && finalCoverage > 30.0f) {
-                // 进一步腐蚀，只保留核心动态区域
-                cv::Mat kernel_core = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(21, 21));
+                static const cv::Mat kernel_core = cv::getStructuringElement(
+                    cv::MORPH_ELLIPSE, cv::Size(21, 21));
                 cv::erode(finalMask, finalMask, kernel_core);
-                std::cout << "[WARNING] Very low features (" << lastFeatureCount 
-                          << "), using core-only mask" << std::endl;
             }
-            
+
             mpORBextractorLeft->mDynamicMask = finalMask;
-            savedFinalMask = finalMask.clone();
             
         } else {
             mpORBextractorLeft->mDynamicMask = cv::Mat();
         }
     } else {
+        auto t_sam2_end = std::chrono::steady_clock::now();
+        mCurrentFrameTiming.sam2_detect_ms = std::chrono::duration_cast<std::chrono::duration<double,std::milli>>(t_sam2_end - t_sam2_start).count();
         std::cerr << "SAM2 Detection failed in GrabImageRGBD!" << std::endl;
         mpORBextractorLeft->mDynamicMask = cv::Mat();
     }
-
-    // 保存当前灰度图用于下一帧LK验证（已在函数开头转换为灰度图）
-    lastGrayImage = currentGray.clone();
-    hasLastFrame = true;
 
     // 将mImGray也转换为单通道灰度图（用于ORB特征提取）
     if(mImGray.channels()==3)
@@ -1744,10 +1712,21 @@ Sophus::SE3f Tracking::GrabImageRGBD(const cv::Mat &imRGB,const cv::Mat &imD, co
     if((fabs(mDepthMapFactor-1.0f)>1e-5) || imDepth.type()!=CV_32F)
         imDepth.convertTo(imDepth,CV_32F,mDepthMapFactor);
 
-    if (mSensor == System::RGBD)
-        mCurrentFrame = Frame(mImGray,imDepth,timestamp,mpORBextractorLeft,mpORBVocabulary,mK,mDistCoef,mbf,mThDepth,mpCamera);
-    else if(mSensor == System::IMU_RGBD)
-        mCurrentFrame = Frame(mImGray,imDepth,timestamp,mpORBextractorLeft,mpORBVocabulary,mK,mDistCoef,mbf,mThDepth,mpCamera,&mLastFrame,*mpImuCalib);
+    {
+        // ===== ORB 特征提取计时（包含在 Frame 构造函数中）=====
+        auto t_orb_start = std::chrono::steady_clock::now();
+        if (mSensor == System::RGBD)
+            mCurrentFrame = Frame(mImGray,imDepth,timestamp,mpORBextractorLeft,mpORBVocabulary,mK,mDistCoef,mbf,mThDepth,mpCamera);
+        else if(mSensor == System::IMU_RGBD)
+            mCurrentFrame = Frame(mImGray,imDepth,timestamp,mpORBextractorLeft,mpORBVocabulary,mK,mDistCoef,mbf,mThDepth,mpCamera,&mLastFrame,*mpImuCalib);
+        auto t_orb_end = std::chrono::steady_clock::now();
+        mCurrentFrameTiming.orb_extract_ms = std::chrono::duration_cast<std::chrono::duration<double,std::milli>>(t_orb_end - t_orb_start).count();
+    }
+
+#ifdef REGISTER_TIMES
+    // ORB 提取耗时（由 Frame 构造函数内部计时）
+    mCurrentFrameTiming.orb_extract_ms = mCurrentFrame.mTimeORB_Ext;
+#endif
 
     // 更新特征点数量用于下一帧自适应调整
     lastFeatureCount = mCurrentFrame.N;
@@ -1755,9 +1734,6 @@ Sophus::SE3f Tracking::GrabImageRGBD(const cv::Mat &imRGB,const cv::Mat &imD, co
     // 从ORB提取器获取被YOLO+SAM2掩膜剔除的特征点（红色点）
     // 这些点是ORB提取后被掩膜过滤掉的真实特征点
     mYoloKeyPoints = mpORBextractorLeft->mvFilteredKeyPoints;
-    
-    std::cout << "[FEATURES] Extracted " << lastFeatureCount << " features, filtered " 
-              << mYoloKeyPoints.size() << " dynamic points" << std::endl;
     
     // 🔍 诊断：如果特征点为0，打印详细信息
     if (lastFeatureCount == 0) {
@@ -1778,10 +1754,14 @@ Sophus::SE3f Tracking::GrabImageRGBD(const cv::Mat &imRGB,const cv::Mat &imD, co
         cv::Mat yolo_mask = mpDetector->GetDynamicMask();
         OpticalFlowDetector* pOptFlow = mpDetector->GetOpticalFlowDetector();
         if (pOptFlow) {
+            // ===== LK 光流计时 =====
+            auto t_lk_start = std::chrono::steady_clock::now();
             std::vector<int> dynamicIndices = pOptFlow->FilterDynamicFeaturePoints(
                 mImGray, last_gray_image, 
                 mCurrentFrame, mLastFrame, 
                 yolo_mask);
+            auto t_lk_end = std::chrono::steady_clock::now();
+            mCurrentFrameTiming.lk_optflow_ms = std::chrono::duration_cast<std::chrono::duration<double,std::milli>>(t_lk_end - t_lk_start).count();
             
             // 标记这些特征点为LK光流动态点（状态=2）并记录用于可视化
             mLKKeyPoints.clear();
@@ -1795,14 +1775,7 @@ Sophus::SE3f Tracking::GrabImageRGBD(const cv::Mat &imRGB,const cv::Mat &imD, co
                 }
             }
             
-            // 统计被过滤的点
-            std::cout << "[LK Filter] Checked " << mCurrentFrame.N << " features, found " 
-                      << dynamicIndices.size() << " dynamic points (blue)" << std::endl;
         }
-    } else {
-        std::cout << "[LK Filter] Skipped: has_last=" << has_last_frame 
-                  << ", last_gray_empty=" << last_gray_image.empty()
-                  << ", N=" << mCurrentFrame.N << std::endl;
     }
 
     // 更新光流所需的上一帧信息
@@ -1827,6 +1800,20 @@ Sophus::SE3f Tracking::GrabImageRGBD(const cv::Mat &imRGB,const cv::Mat &imD, co
 #endif
 
     Track();
+
+    // ===== 完成当前帧计时，记录总耗时并保存 =====
+    auto t_frame_end = std::chrono::steady_clock::now();
+    mCurrentFrameTiming.total_ms = std::chrono::duration_cast<std::chrono::duration<double,std::milli>>(t_frame_end - t_frame_start).count();
+    mCurrentFrameTiming.frame_id = static_cast<long long>(mCurrentFrame.mnId);
+    mvFrameTimings.push_back(mCurrentFrameTiming);
+
+    // 更新跟踪吞吐 FPS（指数滑动平均，alpha=0.1）
+    if (mCurrentFrameTiming.total_ms > 0.0) {
+        double instantFps = 1000.0 / mCurrentFrameTiming.total_ms;
+        double cur = mTrackFps.load(std::memory_order_relaxed);
+        mTrackFps.store(cur < 1e-6 ? instantFps : cur * 0.9 + instantFps * 0.1,
+                        std::memory_order_relaxed);
+    }
 
     return mCurrentFrame.GetPose();
 }
@@ -2204,7 +2191,10 @@ void Tracking::Track()
 #ifdef REGISTER_TIMES
         std::chrono::steady_clock::time_point time_StartPreIMU = std::chrono::steady_clock::now();
 #endif
+        auto t_imu_start = std::chrono::steady_clock::now();
         PreintegrateIMU();
+        auto t_imu_end = std::chrono::steady_clock::now();
+        mCurrentFrameTiming.imu_preint_ms = std::chrono::duration_cast<std::chrono::duration<double,std::milli>>(t_imu_end - t_imu_start).count();
 #ifdef REGISTER_TIMES
         std::chrono::steady_clock::time_point time_EndPreIMU = std::chrono::steady_clock::now();
 
@@ -2262,6 +2252,7 @@ void Tracking::Track()
 #ifdef REGISTER_TIMES
         std::chrono::steady_clock::time_point time_StartPosePred = std::chrono::steady_clock::now();
 #endif
+        auto t_pose_start = std::chrono::steady_clock::now();
 
         // Initial camera pose estimation using motion model or relocalization (if tracking is lost)
         if(!mbOnlyTracking)
@@ -2280,13 +2271,18 @@ void Tracking::Track()
                 {
                     Verbose::PrintMess("TRACK: Track with respect to the reference KF ", Verbose::VERBOSITY_DEBUG);
                     bOK = TrackReferenceKeyFrame();
+                    mCurrentFrameTiming.track_method = "RefKF";
                 }
                 else
                 {
                     Verbose::PrintMess("TRACK: Track with motion model", Verbose::VERBOSITY_DEBUG);
                     bOK = TrackWithMotionModel();
+                    mCurrentFrameTiming.track_method = "MotionModel";
                     if(!bOK)
+                    {
                         bOK = TrackReferenceKeyFrame();
+                        mCurrentFrameTiming.track_method = "RefKF(fallback)";
+                    }
                 }
 
 
@@ -2448,11 +2444,15 @@ void Tracking::Track()
         double timePosePred = std::chrono::duration_cast<std::chrono::duration<double,std::milli> >(time_EndPosePred - time_StartPosePred).count();
         vdPosePred_ms.push_back(timePosePred);
 #endif
-
+        {
+            auto t_pose_end = std::chrono::steady_clock::now();
+            mCurrentFrameTiming.pose_pred_ms = std::chrono::duration_cast<std::chrono::duration<double,std::milli>>(t_pose_end - t_pose_start).count();
+        }
 
 #ifdef REGISTER_TIMES
         std::chrono::steady_clock::time_point time_StartLMTrack = std::chrono::steady_clock::now();
 #endif
+        auto t_lmtrack_start = std::chrono::steady_clock::now();
         // If we have an initial estimation of the camera pose and matching. Track the local map.
         if(!mbOnlyTracking)
         {
@@ -2537,6 +2537,10 @@ void Tracking::Track()
         double timeLMTrack = std::chrono::duration_cast<std::chrono::duration<double,std::milli> >(time_EndLMTrack - time_StartLMTrack).count();
         vdLMTrack_ms.push_back(timeLMTrack);
 #endif
+        {
+            auto t_lmtrack_end = std::chrono::steady_clock::now();
+            mCurrentFrameTiming.track_lmap_ms = std::chrono::duration_cast<std::chrono::duration<double,std::milli>>(t_lmtrack_end - t_lmtrack_start).count();
+        }
 
         // Update drawer
         mpFrameDrawer->Update(this);
@@ -2582,13 +2586,17 @@ void Tracking::Track()
 #ifdef REGISTER_TIMES
             std::chrono::steady_clock::time_point time_StartNewKF = std::chrono::steady_clock::now();
 #endif
+            auto t_kf_start = std::chrono::steady_clock::now();
             bool bNeedKF = NeedNewKeyFrame();
 
             // Check if we need to insert a new keyframe
             // if(bNeedKF && bOK)
             if(bNeedKF && (bOK || (mInsertKFsLost && mState==RECENTLY_LOST &&
                                    (mSensor == System::IMU_MONOCULAR || mSensor == System::IMU_STEREO || mSensor == System::IMU_RGBD))))
+            {
                 CreateNewKeyFrame();
+                mCurrentFrameTiming.is_keyframe = true;
+            }
 
 #ifdef REGISTER_TIMES
             std::chrono::steady_clock::time_point time_EndNewKF = std::chrono::steady_clock::now();
@@ -2596,6 +2604,10 @@ void Tracking::Track()
             double timeNewKF = std::chrono::duration_cast<std::chrono::duration<double,std::milli> >(time_EndNewKF - time_StartNewKF).count();
             vdNewKF_ms.push_back(timeNewKF);
 #endif
+            {
+                auto t_kf_end = std::chrono::steady_clock::now();
+                mCurrentFrameTiming.new_kf_ms = std::chrono::duration_cast<std::chrono::duration<double,std::milli>>(t_kf_end - t_kf_start).count();
+            }
 
             // We allow points with high innovation (considererd outliers by the Huber Function)
             // pass to the new keyframe, so that bundle adjustment will finally decide
@@ -4731,6 +4743,92 @@ cv::Mat Tracking::ComputeMonocularDepth()
     depthMap.convertTo(depth16u, CV_16U, 1000.0);  // 转换为毫米单位
     
     return depth16u;
+}
+
+void Tracking::SaveTimingJson(const std::string& filePath, const std::string& datasetName,
+                              double denseStorageMs, double denseReconMs, int denseKFCount)
+{
+    std::ofstream ofs(filePath);
+    if (!ofs.is_open()) {
+        std::cerr << "[Timing] Failed to open file for writing: " << filePath << std::endl;
+        return;
+    }
+
+    // 计算统计数据
+    double total_sam2 = 0, total_orb = 0, total_lk = 0;
+    double total_imu = 0, total_pose = 0, total_lmap = 0, total_kf = 0, total_all = 0;
+    size_t n = mvFrameTimings.size();
+
+    ofs << "{\n";
+    ofs << "  \"dataset\": \"" << datasetName << "\",\n";
+    ofs << "  \"summary\": {\n";
+    ofs << "    \"total_frames\": " << n << ",\n";
+
+    if (n > 0) {
+        for (const auto& t : mvFrameTimings) {
+            total_sam2  += t.sam2_detect_ms;
+            total_orb   += t.orb_extract_ms;
+            total_lk    += t.lk_optflow_ms;
+            total_imu   += t.imu_preint_ms;
+            total_pose  += t.pose_pred_ms;
+            total_lmap  += t.track_lmap_ms;
+            total_kf    += t.new_kf_ms;
+            total_all   += t.total_ms;
+        }
+        auto fmt = [&](double v) -> double { return v / static_cast<double>(n); };
+        ofs << std::fixed << std::setprecision(4);
+        ofs << "    \"avg_sam2_detect_ms\": "  << fmt(total_sam2)  << ",\n";
+        ofs << "    \"avg_orb_extract_ms\": "  << fmt(total_orb)   << ",\n";
+        ofs << "    \"avg_lk_optflow_ms\": "   << fmt(total_lk)    << ",\n";
+        ofs << "    \"avg_imu_preint_ms\": "   << fmt(total_imu)   << ",\n";
+        ofs << "    \"avg_pose_pred_ms\": "    << fmt(total_pose)  << ",\n";
+        ofs << "    \"avg_track_lmap_ms\": "   << fmt(total_lmap)  << ",\n";
+        ofs << "    \"avg_new_kf_ms\": "       << fmt(total_kf)    << ",\n";
+        ofs << "    \"avg_total_ms\": "        << fmt(total_all)   << ",\n";
+        ofs << "    \"avg_fps\": "             << (fmt(total_all) > 0.0 ? 1000.0 / fmt(total_all) : 0.0) << ",\n";
+        // 稠密建图总耗时（数据集级别，非单帧）
+        ofs << "    \"dense_map_kf_count\": "         << denseKFCount << ",\n";
+        ofs << "    \"dense_map_storage_ms\": "       << std::fixed << std::setprecision(4) << denseStorageMs << ",\n";
+        ofs << "    \"dense_map_reconstruction_ms\": "<< std::fixed << std::setprecision(4) << denseReconMs << ",\n";
+        ofs << "    \"dense_map_total_ms\": "         << std::fixed << std::setprecision(4) << (denseStorageMs + denseReconMs) << "\n";
+    } else {
+        ofs << "    \"avg_total_ms\": 0,\n";
+        ofs << "    \"dense_map_kf_count\": 0,\n";
+        ofs << "    \"dense_map_storage_ms\": 0,\n";
+        ofs << "    \"dense_map_reconstruction_ms\": 0,\n";
+        ofs << "    \"dense_map_total_ms\": 0\n";
+    }
+    ofs << "  },\n";
+
+    // 逐帧数据
+    ofs << "  \"frames\": [\n";
+    for (size_t i = 0; i < n; ++i) {
+        const auto& t = mvFrameTimings[i];
+        ofs << std::fixed << std::setprecision(4);
+        ofs << "    {\n";
+        ofs << "      \"frame_id\": "         << t.frame_id        << ",\n";
+        ofs << "      \"timestamp\": "        << std::setprecision(6) << t.timestamp        << ",\n";
+        ofs << std::setprecision(4);
+        ofs << "      \"sam2_detect_ms\": "   << t.sam2_detect_ms  << ",\n";
+        ofs << "      \"orb_extract_ms\": "   << t.orb_extract_ms  << ",\n";
+        ofs << "      \"lk_optflow_ms\": "    << t.lk_optflow_ms   << ",\n";
+        ofs << "      \"imu_preint_ms\": "    << t.imu_preint_ms   << ",\n";
+        ofs << "      \"pose_pred_ms\": "     << t.pose_pred_ms    << ",\n";
+        ofs << "      \"track_lmap_ms\": "    << t.track_lmap_ms   << ",\n";
+        ofs << "      \"new_kf_ms\": "        << t.new_kf_ms       << ",\n";
+        ofs << "      \"total_ms\": "         << t.total_ms        << ",\n";
+        ofs << "      \"track_method\": \""   << t.track_method    << "\",\n";
+        ofs << "      \"is_keyframe\": "      << (t.is_keyframe ? "true" : "false") << "\n";
+        ofs << "    }";
+        if (i + 1 < n) ofs << ",";
+        ofs << "\n";
+    }
+    ofs << "  ]\n";
+    ofs << "}\n";
+
+    ofs.close();
+    std::cout << "[Timing] Saved per-frame timing to: " << filePath
+              << "  (" << n << " frames)" << std::endl;
 }
 
 } //namespace ORB_SLAM
