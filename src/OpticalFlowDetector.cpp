@@ -783,6 +783,9 @@ std::vector<int> OpticalFlowDetector::FilterDynamicFeaturePoints(
 {
     std::vector<int> dynamic_indices;
     mImageSize = curr_img.size();
+    if (mbLogFlow)
+        mFlowLog.clear();
+    mLastPyramidLevel = 0;
     
     // 检查图像是否可用
     if (curr_img.empty() || prev_img.empty()) {
@@ -855,6 +858,7 @@ std::vector<int> OpticalFlowDetector::FilterDynamicFeaturePoints(
     std::vector<float> err;
     
     int adaptiveLevel = AdaptivePyramidLevel(yolo_mask);
+    mLastPyramidLevel = adaptiveLevel;
     
     cv::calcOpticalFlowPyrLK(
         curr_img, prev_img,
@@ -914,19 +918,41 @@ std::vector<int> OpticalFlowDetector::FilterDynamicFeaturePoints(
     }
     
     for (size_t i = 0; i < curr_pts.size(); i++) {
+        auto log_early = [&](float fb, const std::string& reason) {
+            if (!mbLogFlow)
+                return;
+            FlowObservation obs;
+            obs.point_id = candidate_indices[i];
+            obs.x = curr_pts[i].x;
+            obs.y = curr_pts[i].y;
+            obs.prev_x = prev_pts_tracked[i].x;
+            obs.prev_y = prev_pts_tracked[i].y;
+            obs.back_x = curr_pts_back[i].x;
+            obs.back_y = curr_pts_back[i].y;
+            obs.fb_error = fb;
+            obs.fwd_ok = status[i] ? 1 : 0;
+            obs.back_ok = status_back[i] ? 1 : 0;
+            obs.rejected = 0;
+            obs.pyramid_level = adaptiveLevel;
+            obs.reason = reason;
+            mFlowLog.push_back(obs);
+        };
         // 检查光流跟踪是否成功
         if (!status[i] || !status_back[i]) {
+            log_early(-1.f, "track_fail");
             continue;
         }
         
         // 前后向误差校验
         float fb_error = Distance(curr_pts[i], curr_pts_back[i]);
         if (fb_error > mFBErrorThreshold) {
+            log_early(fb_error, "fb_fail");
             continue;
         }
         
         // 检查跟踪到的点是否在图像范围内
         if (!IsInImage(prev_pts_tracked[i], prev_img.size())) {
+            log_early(fb_error, "out_of_image");
             continue;
         }
         
@@ -934,6 +960,8 @@ std::vector<int> OpticalFlowDetector::FilterDynamicFeaturePoints(
         int curr_idx = candidate_indices[i];
         
         bool is_dynamic = false;
+        std::string dyn_reason;
+        float decision_error = -1.f;
         
         // 如果有位姿信息，使用几何一致性检测
         if (hasPose) {
@@ -984,9 +1012,11 @@ std::vector<int> OpticalFlowDetector::FilterDynamicFeaturePoints(
             if (has_expected && IsInImage(expected_pt, prev_img.size())) {
                 float deviation = Distance(prev_pts_tracked[i], expected_pt);
                 float dynamic_threshold = mDeviationThreshold * 1.5f;  // 3.0像素
+                decision_error = deviation;
                 
                 if (deviation > dynamic_threshold) {
                     is_dynamic = true;
+                    dyn_reason = "pose_deviation";
                 }
             }
         }
@@ -1000,9 +1030,30 @@ std::vector<int> OpticalFlowDetector::FilterDynamicFeaturePoints(
             
             // 阈值：如果偏离中值光流超过5像素，认为是动态点
             float flow_threshold = 5.0f;
+            decision_error = flow_deviation;
             if (flow_deviation > flow_threshold) {
                 is_dynamic = true;
+                dyn_reason = "median_flow";
             }
+        }
+
+        if (mbLogFlow) {
+            FlowObservation obs;
+            obs.point_id = curr_idx;
+            obs.x = curr_pts[i].x;
+            obs.y = curr_pts[i].y;
+            obs.prev_x = prev_pts_tracked[i].x;
+            obs.prev_y = prev_pts_tracked[i].y;
+            obs.back_x = curr_pts_back[i].x;
+            obs.back_y = curr_pts_back[i].y;
+            obs.fb_error = fb_error;
+            obs.decision_error = decision_error;
+            obs.fwd_ok = status[i] ? 1 : 0;
+            obs.back_ok = status_back[i] ? 1 : 0;
+            obs.rejected = is_dynamic ? 1 : 0;
+            obs.pyramid_level = adaptiveLevel;
+            obs.reason = is_dynamic ? dyn_reason : "kept";
+            mFlowLog.push_back(obs);
         }
         
         if (is_dynamic) {

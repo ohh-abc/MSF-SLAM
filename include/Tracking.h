@@ -81,6 +81,10 @@ public:
     void SetLoopClosing(LoopClosing* pLoopClosing);
     void SetViewer(Viewer* pViewer);
     void SetDetector(SAM2Detector* pDetector);
+    void ConfigureExport(const std::string& export_dir);
+    void SetExportFrameMeta(const std::string& rgb_ts, const std::string& depth_ts,
+                            const std::string& rgb_path, const std::string& depth_path,
+                            int index);
     void SetStepByStep(bool bSet);
     bool GetStepByStep();
 
@@ -148,6 +152,7 @@ public:
     // Visualization for dynamic points
     vector<cv::Point2f> mYoloKeyPoints; // Points filtered by YOLO+SAM2
     vector<cv::Point2f> mLKKeyPoints;   // Points filtered by LK Optical Flow
+    vector<int> mLKIndices;
 
     // Initialization Variables (Monocular)
     std::vector<int> mvIniLastMatches;
@@ -403,6 +408,19 @@ protected:
     Sophus::SE3f mTlr;
 
     void newParameterLoader(Settings* settings);
+    void ExportThesisFrame();
+    bool ExportFrameSelected() const;
+
+    std::string mExportDir;
+    std::unordered_set<std::string> mExportTimestamps;
+    bool mExportAll = false;
+    std::string mExportRgbTs;
+    std::string mExportDepthTs;
+    std::string mExportRgbPath;
+    std::string mExportDepthPath;
+    std::string mExportPrevRgbTs;
+    int mExportIndex = -1;
+    bool mExportIndexReady = false;
 
 #ifdef REGISTER_LOOP
     bool Stop();

@@ -18,6 +18,7 @@
 #include <opencv2/video/tracking.hpp>
 #include <vector>
 #include <deque>
+#include <string>
 #include "Frame.h"
 
 namespace ORB_SLAM3
@@ -74,6 +75,27 @@ public:
      */
     int GetTrackedPointsCount() const { return mTrackedPointsCount; }
     int GetDynamicPointsCount() const { return mDynamicPointsCount; }
+
+    struct FlowObservation {
+        int point_id = -1;
+        float x = 0.f;
+        float y = 0.f;
+        float prev_x = -1.f;
+        float prev_y = -1.f;
+        float back_x = -1.f;
+        float back_y = -1.f;
+        float fb_error = -1.f;
+        float decision_error = -1.f;
+        int fwd_ok = 0;
+        int back_ok = 0;
+        int rejected = 0;
+        int pyramid_level = 0;
+        std::string reason;
+    };
+
+    void EnableFlowLog(bool enable) { mbLogFlow = enable; }
+    const std::vector<FlowObservation>& FlowLog() const { return mFlowLog; }
+    int LastPyramidLevel() const { return mLastPyramidLevel; }
     
 private:
     // ============ 核心算法 ============
@@ -257,6 +279,9 @@ private:
     // ============ 调试信息 ============
     int mTrackedPointsCount;        // 跟踪的点数
     int mDynamicPointsCount;        // 检测到的动态点数
+    bool mbLogFlow = false;
+    int mLastPyramidLevel = 0;
+    std::vector<FlowObservation> mFlowLog;
     
     // ============ 图像尺寸 ============
     cv::Size mImageSize;            // 当前图像尺寸

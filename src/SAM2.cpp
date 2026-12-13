@@ -1,58 +1,23 @@
 #include "SAM2.hpp"
+#include "OnnxSession.h"
 #include <iostream>
 #include <vector>
 #include <cstring>
 
-SAM2::SAM2(const std::string& encoder_path, const std::string& decoder_path, bool use_gpu)
+SAM2::SAM2(const std::string& encoder_path, const std::string& decoder_path,
+           const InferenceConfig& config)
     : env(ORT_LOGGING_LEVEL_WARNING, "SAM2_ENV"), encoder_session(nullptr), decoder_session(nullptr) {
     
-    Ort::SessionOptions session_options;
-    
-    // 优化配置 - 减少警告并提升性能
-    session_options.SetIntraOpNumThreads(4);  // 增加线程数提升性能
-    session_options.SetInterOpNumThreads(2);  // 适度并行
-    session_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);  // 启用所有优化
-    session_options.SetExecutionMode(ExecutionMode::ORT_PARALLEL);  // 并行执行提升性能
-    
-    // 设置日志级别减少警告输出
-    session_options.SetLogSeverityLevel(2);  // 只显示错误和警告
-    
-    if (use_gpu) {
-        bool trt_success = false;
-        
-        // 优先尝试 TensorRT 加速（SAM2 encoder 特别吃 GPU，TRT 能显著加速）
-        #ifdef USE_TENSORRT
-        try {
-            OrtTensorRTProviderOptions trt_options{};
-            trt_options.device_id = 0;
-            trt_options.trt_max_partition_iterations = 1000;  // must be > 0
-            trt_options.trt_min_subgraph_size = 1;            // must be > 0
-            trt_options.trt_max_workspace_size = 2ULL << 30;  // 2GB workspace (SAM2需要更大)
-            trt_options.trt_fp16_enable = 1;  // FP16 加速
-            trt_options.trt_engine_cache_enable = 1;  // 缓存引擎（首次运行慢，之后快）
-            trt_options.trt_engine_cache_path = "./trt_cache";
-            session_options.AppendExecutionProvider_TensorRT(trt_options);
-            // SAM2 loaded with TensorRT (FP16)
-            trt_success = true;
-        } catch (const std::exception& e) {
-            // TensorRT failed for SAM2, falling back to CUDA
-        }
-        #endif
-        
-        // TensorRT 失败则回退到 CUDA
-        if (!trt_success) {
-            OrtCUDAProviderOptions cuda_options{};
-            cuda_options.device_id = 0;
-            cuda_options.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchHeuristic;
-            cuda_options.do_copy_in_default_stream = 0;
-            cuda_options.arena_extend_strategy = 0;
-            session_options.AppendExecutionProvider_CUDA(cuda_options);
-            // SAM2 loaded on GPU (CUDA)
-        }
-    }
-    
-    encoder_session = Ort::Session(env, encoder_path.c_str(), session_options);
-    decoder_session = Ort::Session(env, decoder_path.c_str(), session_options);
+    InferenceConfig encoder_config = config;
+    InferenceConfig decoder_config = config;
+    encoder_config.int8 = config.sam2_encoder_int8;
+    decoder_config.int8 = config.sam2_decoder_int8;
+    encoder_config.fp16 = config.fp16 && config.sam2_encoder_fp16;
+    decoder_config.fp16 = config.fp16 && config.sam2_decoder_fp16;
+    encoder_config.use_tensorrt = config.use_tensorrt && config.sam2_encoder_tensorrt;
+    decoder_config.use_tensorrt = config.use_tensorrt && config.sam2_decoder_tensorrt;
+    encoder_session = CreateInferenceSession(env, encoder_path, encoder_config, "SAM2_encoder");
+    decoder_session = CreateInferenceSession(env, decoder_path, decoder_config, "SAM2_decoder");
 }
 
 void SAM2::preprocess(const cv::Mat& image) {
@@ -64,14 +29,15 @@ void SAM2::preprocess(const cv::Mat& image) {
     // ============================================================
     const int target_size = 1024;
     
-    cv::Mat resized_image;
-    cv::resize(image, resized_image, cv::Size(target_size, target_size));
+    cv::Mat resized_bgr, resized_image;
+    cv::resize(image, resized_bgr, cv::Size(target_size, target_size));
+    cv::cvtColor(resized_bgr, resized_image, cv::COLOR_BGR2RGB);
     
     // SAM2 标准归一化参数
     cv::Mat float_image;
     resized_image.convertTo(float_image, CV_32F);
     
-    // SAM2 归一化参数（BGR 顺序，因为 OpenCV 默认是 BGR）
+    // SAM2 normalization in the model's RGB channel order.
     cv::Scalar mean(123.675, 116.28, 103.53);
     cv::Scalar std(58.395, 57.12, 57.375);
     float_image -= mean;
@@ -81,11 +47,10 @@ void SAM2::preprocess(const cv::Mat& image) {
     input_image.resize(target_size * target_size * 3);
     input_dims = {1, 3, target_size, target_size};
     
-    // BGR -> RGB 转换
     cv::split(float_image, std::vector<cv::Mat>{
-        cv::Mat(target_size, target_size, CV_32F, &input_image[2 * target_size * target_size]),
+        cv::Mat(target_size, target_size, CV_32F, &input_image[0 * target_size * target_size]),
         cv::Mat(target_size, target_size, CV_32F, &input_image[1 * target_size * target_size]),
-        cv::Mat(target_size, target_size, CV_32F, &input_image[0 * target_size * target_size])
+        cv::Mat(target_size, target_size, CV_32F, &input_image[2 * target_size * target_size])
     });
 }
 

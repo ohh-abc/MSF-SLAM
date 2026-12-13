@@ -24,6 +24,7 @@
 #include <unistd.h>
 #include<stdio.h>
 #include<stdlib.h>
+#include<cstdint>
 #include<string>
 #include<thread>
 #include<opencv2/core/core.hpp>
@@ -192,6 +193,9 @@ public:
     
     // 稠密地图相关接口（新增）
     void EnableDenseMapping(bool enable);
+    void SetExportFrameMeta(const std::string& rgb_ts, const std::string& depth_ts,
+                            const std::string& rgb_path, const std::string& depth_path,
+                            int index);
     void SaveDenseMap(const std::string& filename);
     void SaveDenseMapFinal();  // 在 Shutdown 最后调用，不会因为崩溃影响其他文件
     void ClearDenseMap();
@@ -208,6 +212,10 @@ public:
 
 private:
 
+    // Export the visualization corresponding to one completed Track* call.
+    // Keeping this synchronous guarantees one output image per input frame.
+    void SaveCurrentFrameResult(double timestamp);
+
     void SaveAtlas(int type);
     bool LoadAtlas(int type);
 
@@ -221,6 +229,14 @@ private:
 
     // Dataset sequence name (from constructor argument)
     std::string mStrSequence;
+
+    // Per-frame visualization export. Dataset runs enable it by default; the
+    // YAML settings can explicitly enable/disable it for any input source.
+    bool mbSaveFrameResults = false;
+    std::string mFrameResultsDir;
+    std::string mFrameResultFormat = "jpg";
+    int mFrameResultQuality = 95;
+    std::uint64_t mnFrameResultIndex = 0;
 
     // ===== 稠密建图耗时统计 =====
     double mDenseStorageMs    = 0.0;   // 所有关键帧存储（AddKeyFrameCloudFiltered）累积耗时

@@ -3,10 +3,12 @@
 #include <onnxruntime_cxx_api.h>
 #include <string>
 #include <vector>
+#include "InferenceConfig.h"
 
 class SAM2 {
 public:
-    SAM2(const std::string& encoder_path, const std::string& decoder_path, bool use_gpu);
+    SAM2(const std::string& encoder_path, const std::string& decoder_path,
+         const InferenceConfig& config = {});
     
     bool setImage(const cv::Mat& image);
     cv::Mat predict(const cv::Rect& box_prompt);

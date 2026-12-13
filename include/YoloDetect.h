@@ -6,6 +6,7 @@
 #include <vector>
 #include <string>
 #include <map>
+#include "InferenceConfig.h"
 
 struct Detection {
     cv::Rect box;
@@ -16,10 +17,12 @@ struct Detection {
 class YoloDetection
 {
 public:
-    YoloDetection(const std::string& model_path, bool use_gpu, const std::vector<std::string>& class_names);
+    YoloDetection(const std::string& model_path, const InferenceConfig& config,
+                  const std::vector<std::string>& class_names);
     ~YoloDetection() = default;
     
     std::vector<Detection> detect(cv::Mat& image, float conf_threshold = 0.25f, float iou_threshold = 0.45f);
+    const std::vector<std::string>& classNames() const { return class_names_list; }
     
 private:
     void preprocess(cv::Mat& image);
@@ -32,7 +35,9 @@ private:
     std::vector<int64_t> input_dims;
     std::vector<float> input_image;
     std::vector<std::string> class_names_list;
-    cv::Size2f scale_factors;
+    float resize_scale = 1.0f;
+    cv::Point padding;
+    cv::Size original_size;
 };
 
 #endif

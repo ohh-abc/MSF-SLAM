@@ -20,6 +20,8 @@
 #include<algorithm>
 #include<fstream>
 #include<chrono>
+#include<cstdlib>
+#include<string>
 
 #include<opencv2/core/core.hpp>
 
@@ -29,7 +31,8 @@
 using namespace std;
 
 void LoadImages(const string &strAssociationFilename, vector<string> &vstrImageFilenamesRGB,
-                vector<string> &vstrImageFilenamesD, vector<double> &vTimestamps);
+                vector<string> &vstrImageFilenamesD, vector<double> &vTimestamps,
+                vector<string> &vRgbTimestamps, vector<string> &vDepthTimestamps);
 
 int main(int argc, char **argv)
 {
@@ -43,8 +46,11 @@ int main(int argc, char **argv)
     vector<string> vstrImageFilenamesRGB;
     vector<string> vstrImageFilenamesD;
     vector<double> vTimestamps;
+    vector<string> vRgbTimestamps;
+    vector<string> vDepthTimestamps;
     string strAssociationFilename = string(argv[4]);
-    LoadImages(strAssociationFilename, vstrImageFilenamesRGB, vstrImageFilenamesD, vTimestamps);
+    LoadImages(strAssociationFilename, vstrImageFilenamesRGB, vstrImageFilenamesD, vTimestamps,
+               vRgbTimestamps, vDepthTimestamps);
 
     // Check consistency in the number of images and depthmaps
     int nImages = vstrImageFilenamesRGB.size();
@@ -61,12 +67,31 @@ int main(int argc, char **argv)
 
     // Create SLAM system. It initializes all system threads and gets ready to process frames.
     string strDatasetName = std::filesystem::path(string(argv[3])).filename().string();
-    ORB_SLAM3::System SLAM(argv[1],argv[2],ORB_SLAM3::System::RGBD,true,0,strDatasetName);
+    bool bUseViewer = true;
+    if(const char* no_viewer = std::getenv("MSF_NO_VIEWER"))
+        bUseViewer = std::string(no_viewer) == "0";
+    ORB_SLAM3::System SLAM(argv[1],argv[2],ORB_SLAM3::System::RGBD,bUseViewer,0,strDatasetName);
+    if(const char* no_dense = std::getenv("MSF_NO_DENSE"))
+    {
+        if(std::string(no_dense) != "0")
+            SLAM.EnableDenseMapping(false);
+    }
     float imageScale = SLAM.GetImageScale();
 
     // Vector for tracking time statistics
     vector<float> vTimesTrack;
     vTimesTrack.resize(nImages);
+
+    if(const char* max_frames = std::getenv("MSF_MAX_FRAMES"))
+    {
+        int limit = std::atoi(max_frames);
+        if(limit > 0 && limit < nImages)
+        {
+            cout << "[Experiment] MSF_MAX_FRAMES=" << limit
+                 << " truncates this run; do not use it for the paper export." << endl;
+            nImages = limit;
+        }
+    }
 
     cout << endl << "-------" << endl;
     cout << "Start processing sequence ..." << endl;
@@ -103,6 +128,8 @@ int main(int argc, char **argv)
 #endif
 
         // Pass the image to the SLAM system (传入完整文件路径用于保存可视化结果)
+        SLAM.SetExportFrameMeta(vRgbTimestamps[ni], vDepthTimestamps[ni],
+                                vstrImageFilenamesRGB[ni], vstrImageFilenamesD[ni], ni);
         SLAM.TrackRGBD(imRGB, imD, tframe, vector<ORB_SLAM3::IMU::Point>(), vstrImageFilenamesRGB[ni]);
 
 #ifdef COMPILEDWITHC14
@@ -140,7 +167,13 @@ int main(int argc, char **argv)
     // Save camera trajectory (在系统关闭前保存)
     std::cout << "\n正在保存轨迹文件..." << std::endl;
     try {
-        SLAM.SaveTrajectoryTUM("CameraTrajectory.txt");
+        string trajPath = "CameraTrajectory.txt";
+        if(const char* exportDir = std::getenv("MSF_EXPORT_DIR"))
+        {
+            if(*exportDir)
+                trajPath = string(exportDir) + "/CameraTrajectory.txt";
+        }
+        SLAM.SaveTrajectoryTUM(trajPath);
         std::cout << "✅ 相机轨迹已保存到 CameraTrajectory.txt" << std::endl;
     } catch (const std::exception& e) {
         std::cerr << "❌ 相机轨迹保存失败: " << e.what() << std::endl;
@@ -149,7 +182,13 @@ int main(int argc, char **argv)
     }
 
     try {
-        SLAM.SaveKeyFrameTrajectoryTUM("KeyFrameTrajectory.txt");
+        string kfPath = "KeyFrameTrajectory.txt";
+        if(const char* exportDir = std::getenv("MSF_EXPORT_DIR"))
+        {
+            if(*exportDir)
+                kfPath = string(exportDir) + "/KeyFrameTrajectory.txt";
+        }
+        SLAM.SaveKeyFrameTrajectoryTUM(kfPath);
         std::cout << "✅ 关键帧轨迹已保存到 KeyFrameTrajectory.txt" << std::endl;
     } catch (const std::exception& e) {
         std::cerr << "❌ 关键帧轨迹保存失败: " << e.what() << std::endl;
@@ -172,7 +211,8 @@ int main(int argc, char **argv)
 }
 
 void LoadImages(const string &strAssociationFilename, vector<string> &vstrImageFilenamesRGB,
-                vector<string> &vstrImageFilenamesD, vector<double> &vTimestamps)
+                vector<string> &vstrImageFilenamesD, vector<double> &vTimestamps,
+                vector<string> &vRgbTimestamps, vector<string> &vDepthTimestamps)
 {
     ifstream fAssociation;
     fAssociation.open(strAssociationFilename.c_str());
@@ -186,16 +226,17 @@ void LoadImages(const string &strAssociationFilename, vector<string> &vstrImageF
         {
             stringstream ss;
             ss << s;
-            double t;
-            string sRGB, sD;
-            ss >> t;
-            if(ss.fail()) continue;  // skip non-numeric first token
+            string rgbTs, sRGB, depthTs, sD;
+            ss >> rgbTs;
+            if(rgbTs.empty() || rgbTs[0] == '#') continue;
             ss >> sRGB;
             if(sRGB.empty()) continue;
-            ss >> t;
+            ss >> depthTs;
             ss >> sD;
             if(sD.empty()) continue;
-            vTimestamps.push_back(t);
+            vRgbTimestamps.push_back(rgbTs);
+            vDepthTimestamps.push_back(depthTs);
+            vTimestamps.push_back(std::stod(rgbTs));
             vstrImageFilenamesRGB.push_back(sRGB);
             vstrImageFilenamesD.push_back(sD);
         }

@@ -32,6 +32,9 @@
 #include <iostream>
 #include <fstream>
 #include <iomanip>
+#include <sstream>
+#include <cstdlib>
+#include <filesystem>
 
 #include <mutex>
 #include <chrono>
@@ -41,6 +44,22 @@ using namespace std;
 
 namespace ORB_SLAM3
 {
+
+// The rest of the visualization/inference pipeline has one explicit contract:
+// color frames are stored as OpenCV BGR, regardless of Camera.RGB input order.
+static cv::Mat ToDisplayBgr(const cv::Mat& image, bool input_is_rgb)
+{
+    cv::Mat bgr;
+    if (image.channels() == 1)
+        cv::cvtColor(image, bgr, cv::COLOR_GRAY2BGR);
+    else if (image.channels() == 3 && input_is_rgb)
+        cv::cvtColor(image, bgr, cv::COLOR_RGB2BGR);
+    else if (image.channels() == 4)
+        cv::cvtColor(image, bgr, input_is_rgb ? cv::COLOR_RGBA2BGR : cv::COLOR_BGRA2BGR);
+    else
+        bgr = image.clone();
+    return bgr;
+}
 
 
 Tracking::Tracking(System *pSys, ORBVocabulary* pVoc, FrameDrawer *pFrameDrawer, MapDrawer *pMapDrawer, Atlas *pAtlas, KeyFrameDatabase* pKFDB, const string &strSettingPath, const int sensor, Settings* settings, const string &_nameSeq):
@@ -1447,6 +1466,241 @@ void Tracking::SetDetector(SAM2Detector* pDetector)
     mpDetector = pDetector;
 }
 
+void Tracking::ConfigureExport(const std::string& export_dir)
+{
+    mExportDir = export_dir;
+    mExportTimestamps.clear();
+    mExportAll = false;
+    if (const char* all = std::getenv("MSF_EXPORT_ALL"))
+        mExportAll = std::string(all) != "0" && std::string(all) != "";
+    const char* list_path = std::getenv("MSF_EXPORT_LIST");
+    if (list_path && *list_path) {
+        std::ifstream in(list_path);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.empty() || line[0] == '#')
+                continue;
+            std::stringstream ss(line);
+            std::string ts;
+            ss >> ts;
+            if (!ts.empty())
+                mExportTimestamps.insert(ts);
+        }
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(mExportDir, ec);
+    std::cout << "[Experiment] export_dir=" << mExportDir
+              << " listed_frames=" << mExportTimestamps.size()
+              << " export_all=" << (mExportAll ? 1 : 0) << std::endl;
+}
+
+void Tracking::SetExportFrameMeta(const std::string& rgb_ts, const std::string& depth_ts,
+                                  const std::string& rgb_path, const std::string& depth_path,
+                                  int index)
+{
+    mExportRgbTs = rgb_ts;
+    mExportDepthTs = depth_ts;
+    mExportRgbPath = rgb_path;
+    mExportDepthPath = depth_path;
+    mExportIndex = index;
+}
+
+bool Tracking::ExportFrameSelected() const
+{
+    if (mExportDir.empty() || mExportRgbTs.empty())
+        return false;
+    if (mExportAll || mExportTimestamps.empty())
+        return mExportAll;
+    return mExportTimestamps.count(mExportRgbTs) > 0;
+}
+
+namespace {
+
+std::string JsonEscape(const std::string& s)
+{
+    std::string o;
+    o.reserve(s.size() + 8);
+    for (char c : s) {
+        if (c == '\\' || c == '"') {
+            o.push_back('\\');
+            o.push_back(c);
+        } else if (c == '\n') {
+            o += "\\n";
+        } else {
+            o.push_back(c);
+        }
+    }
+    return o;
+}
+
+const char* TrackingStateName(Tracking::eTrackingState state)
+{
+    switch (state) {
+        case Tracking::NO_IMAGES_YET: return "NO_IMAGES_YET";
+        case Tracking::NOT_INITIALIZED: return "NOT_INITIALIZED";
+        case Tracking::OK: return "OK";
+        case Tracking::RECENTLY_LOST: return "RECENTLY_LOST";
+        case Tracking::LOST: return "LOST";
+        case Tracking::OK_KLT: return "OK_KLT";
+        default: return "SYSTEM_NOT_READY";
+    }
+}
+
+}  // namespace
+
+void Tracking::ExportThesisFrame()
+{
+    if (mExportDir.empty() || mExportRgbTs.empty())
+        return;
+
+    const bool semantic = mpDetector && mpDetector->SemanticEnabled();
+    const bool morphology = mpDetector && mpDetector->MorphologyEnabled();
+    const bool pac = mpDetector && mpDetector->PacLkEnabled();
+    const bool refreshed = mpDetector && mpDetector->RefreshedThisFrame();
+    const cv::Mat filter_mask = mpORBextractorLeft ? mpORBextractorLeft->mDynamicMask : cv::Mat();
+    const int mask_nz = filter_mask.empty() ? 0 : cv::countNonZero(filter_mask);
+
+    std::unordered_set<int> lk_ids(mLKIndices.begin(), mLKIndices.end());
+    int n_sem = 0, n_lk = 0, n_keep = 0;
+    const int n = mCurrentFrame.N;
+    for (int i = 0; i < n; ++i) {
+        const int status = (i < (int)mCurrentFrame.mvDynamicStatus.size())
+                               ? mCurrentFrame.mvDynamicStatus[i] : 0;
+        if (status == 1)
+            ++n_sem;
+        else if (lk_ids.count(i))
+            ++n_lk;
+        else
+            ++n_keep;
+    }
+
+    const bool selected = ExportFrameSelected();
+    std::ofstream index(mExportDir + "/frames_index.jsonl", std::ios::app);
+    if (index) {
+        index << "{\"index\":" << mExportIndex
+              << ",\"rgb_ts\":\"" << JsonEscape(mExportRgbTs) << "\""
+              << ",\"depth_ts\":\"" << JsonEscape(mExportDepthTs) << "\""
+              << ",\"rgb_path\":\"" << JsonEscape(mExportRgbPath) << "\""
+              << ",\"depth_path\":\"" << JsonEscape(mExportDepthPath) << "\""
+              << ",\"state\":\"" << TrackingStateName(mState) << "\""
+              << ",\"n\":" << n
+              << ",\"n_sem\":" << n_sem
+              << ",\"n_lk\":" << n_lk
+              << ",\"n_keep\":" << n_keep
+              << ",\"refresh\":" << (refreshed ? 1 : 0)
+              << ",\"mask_nz\":" << mask_nz
+              << ",\"semantic\":" << (semantic ? 1 : 0)
+              << ",\"morphology\":" << (morphology ? 1 : 0)
+              << ",\"pac_lk\":" << (pac ? 1 : 0)
+              << ",\"exported\":" << (selected ? 1 : 0)
+              << "}\n";
+    }
+
+    if (mExportIndex % 30 == 0) {
+        std::cout << "[Exp] idx=" << mExportIndex
+                  << " ts=" << mExportRgbTs
+                  << " state=" << TrackingStateName(mState)
+                  << " n=" << n
+                  << " sem=" << n_sem
+                  << " lk=" << n_lk
+                  << " mask=" << mask_nz
+                  << " refresh=" << (refreshed ? 1 : 0) << std::endl;
+    }
+
+    if (!selected)
+        return;
+
+    const std::string dir = mExportDir + "/frames/" + mExportRgbTs;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+
+    std::ofstream points(dir + "/points.csv");
+    points << "point_id,x,y,x_un,y_un,octave,stage,keep,reason\n";
+    points << std::fixed << std::setprecision(4);
+    for (int i = 0; i < n; ++i) {
+        const cv::KeyPoint& kp = mCurrentFrame.mvKeys[i];
+        const float xu = (i < (int)mCurrentFrame.mvKeysUn.size()) ? mCurrentFrame.mvKeysUn[i].pt.x : kp.pt.x;
+        const float yu = (i < (int)mCurrentFrame.mvKeysUn.size()) ? mCurrentFrame.mvKeysUn[i].pt.y : kp.pt.y;
+        const int status = (i < (int)mCurrentFrame.mvDynamicStatus.size())
+                               ? mCurrentFrame.mvDynamicStatus[i] : 0;
+        const char* reason = "keep";
+        int keep = 1;
+        if (status == 1) {
+            reason = "semantic_mask";
+            keep = 0;
+        } else if (lk_ids.count(i)) {
+            reason = "pac_lk";
+            keep = 0;
+        }
+        points << i << "," << kp.pt.x << "," << kp.pt.y << ","
+               << xu << "," << yu << "," << kp.octave
+               << ",after_dynamic_filter," << keep << "," << reason << "\n";
+    }
+
+    if (semantic && !filter_mask.empty())
+        cv::imwrite(dir + "/mask_final.png", filter_mask);
+    if (semantic && mpDetector && !mpDetector->GetRawMask().empty())
+        cv::imwrite(dir + "/mask_raw.png", mpDetector->GetRawMask());
+
+    std::ofstream boxes(dir + "/boxes.json");
+    boxes << "{\"refreshed\":" << (refreshed ? "true" : "false")
+          << ",\"mask_source_ts\":\"" << JsonEscape(mpDetector ? mpDetector->MaskSourceTimestamp() : std::string())
+          << "\",\"boxes\":[";
+    if (mpDetector) {
+        const auto& recs = mpDetector->BoxRecords();
+        for (size_t i = 0; i < recs.size(); ++i) {
+            const auto& b = recs[i];
+            if (i) boxes << ",";
+            boxes << "{\"class\":\"" << JsonEscape(b.class_name) << "\""
+                  << ",\"x\":" << b.box.x << ",\"y\":" << b.box.y
+                  << ",\"w\":" << b.box.width << ",\"h\":" << b.box.height
+                  << ",\"score\":" << b.score
+                  << ",\"track_id\":" << b.track_id << "}";
+        }
+    }
+    boxes << "]}\n";
+
+    if (pac && mpDetector && mpDetector->GetOpticalFlowDetector()) {
+        auto* flow = mpDetector->GetOpticalFlowDetector();
+        std::ofstream flow_csv(dir + "/flow.csv");
+        flow_csv << "point_id,x,y,prev_x,prev_y,back_x,back_y,fb_error,decision_error,fwd_ok,back_ok,rejected,pyramid_level,reason,prev_rgb_ts,curr_rgb_ts\n";
+        flow_csv << std::fixed << std::setprecision(4);
+        for (const auto& obs : flow->FlowLog()) {
+            flow_csv << obs.point_id << "," << obs.x << "," << obs.y << ","
+                     << obs.prev_x << "," << obs.prev_y << ","
+                     << obs.back_x << "," << obs.back_y << ","
+                     << obs.fb_error << "," << obs.decision_error << ","
+                     << obs.fwd_ok << "," << obs.back_ok << ","
+                     << obs.rejected << "," << obs.pyramid_level << ","
+                     << obs.reason << ","
+                     << mExportPrevRgbTs << "," << mExportRgbTs << "\n";
+        }
+    }
+
+    std::ofstream state(dir + "/state.json");
+    state << "{\n"
+          << "  \"rgb_ts\": \"" << JsonEscape(mExportRgbTs) << "\",\n"
+          << "  \"depth_ts\": \"" << JsonEscape(mExportDepthTs) << "\",\n"
+          << "  \"rgb_path\": \"" << JsonEscape(mExportRgbPath) << "\",\n"
+          << "  \"depth_path\": \"" << JsonEscape(mExportDepthPath) << "\",\n"
+          << "  \"index\": " << mExportIndex << ",\n"
+          << "  \"tracking_state\": \"" << TrackingStateName(mState) << "\",\n"
+          << "  \"semantic\": " << (semantic ? 1 : 0) << ",\n"
+          << "  \"morphology\": " << (morphology ? 1 : 0) << ",\n"
+          << "  \"pac_lk\": " << (pac ? 1 : 0) << ",\n"
+          << "  \"refreshed\": " << (refreshed ? 1 : 0) << ",\n"
+          << "  \"mask_source_ts\": \"" << JsonEscape(mpDetector ? mpDetector->MaskSourceTimestamp() : std::string()) << "\",\n"
+          << "  \"coverage_rejected\": " << ((mpDetector && mpDetector->CoverageRejected()) ? 1 : 0) << ",\n"
+          << "  \"n_features\": " << n << ",\n"
+          << "  \"n_keep\": " << n_keep << ",\n"
+          << "  \"n_semantic\": " << n_sem << ",\n"
+          << "  \"n_pac_lk\": " << n_lk << ",\n"
+          << "  \"mask_nonzero\": " << mask_nz << ",\n"
+          << "  \"feature_stage\": \"after_dynamic_filter_before_backend\",\n"
+          << "  \"coordinate\": \"mvKeys are pixels on the distorted input image; x_un/y_un are mvKeysUn\"\n"
+          << "}\n";
+}
+
 void Tracking::SetStepByStep(bool bSet)
 {
     bStepByStep = bSet;
@@ -1468,7 +1722,7 @@ Sophus::SE3f Tracking::GrabImageStereo(const cv::Mat &imRectLeft, const cv::Mat 
     mImRight = imRectRight;
     
     // 保存当前双目图像（用于稠密地图构建）
-    mCurrentRGB = imLeft.clone();  // 彩色左图
+    mCurrentRGB = ToDisplayBgr(imLeft, mbRGB);
     mCurrentDepth = cv::Mat();     // 双目模式通过立体匹配计算深度
 
     // Yolo  问题：yolo用的是彩色图像，但是stereo用的是灰度图
@@ -1483,7 +1737,7 @@ Sophus::SE3f Tracking::GrabImageStereo(const cv::Mat &imRectLeft, const cv::Mat 
             std::cout << "WARNING: Converted grayscale image to BGR for YOLO detection" << std::endl;
 } 
         else if (imLeft.channels() == 3) {
-            InputImage = imLeft.clone();
+            InputImage = ToDisplayBgr(imLeft, mbRGB);
 }
         else if (imLeft.channels() == 4) {
          // 处理带透明通道的情况
@@ -1613,26 +1867,32 @@ Sophus::SE3f Tracking::GrabImageRGBD(const cv::Mat &imRGB,const cv::Mat &imD, co
     cv::Mat imDepth = imD;
     
     // 保存当前RGB和Depth（用于稠密地图构建）
-    mCurrentRGB = imRGB.clone();
+    mCurrentRGB = ToDisplayBgr(imRGB, mbRGB);
     mCurrentDepth = imD.clone();
 
     // 第一步：基础检测（YOLO+SAM2）- 在Frame创建前进行
     // SAM2内部会自行克隆彩色图，无需在外部提前克隆
-    const cv::Mat& InputImage = imRGB;
+    const cv::Mat& InputImage = mCurrentRGB;
     static int lastFeatureCount = 1000;  // 上一帧的特征点数
 
     // Clear visualization points
     mYoloKeyPoints.clear();
     mLKKeyPoints.clear();
+    mLKIndices.clear();
     
     // ===== SAM2 检测计时 =====
     auto t_sam2_start = std::chrono::steady_clock::now();
-    if (mpDetector->DetectAndSegment(InputImage)) {
+    const bool semantic_on = mpDetector && mpDetector->SemanticEnabled();
+    if (semantic_on && mpDetector->DetectAndSegment(InputImage)) {
         auto t_sam2_end = std::chrono::steady_clock::now();
         mCurrentFrameTiming.sam2_detect_ms = std::chrono::duration_cast<std::chrono::duration<double,std::milli>>(t_sam2_end - t_sam2_start).count();
         // 成功检测到动态物体
+        if (mpDetector->RefreshedThisFrame())
+            mpDetector->NoteMaskSourceTimestamp(mExportRgbTs);
         cv::Mat dynamicMask = mpDetector->GetDynamicMask();
-        if (!dynamicMask.empty()) {
+        if (!dynamicMask.empty() && !mpDetector->MorphologyEnabled()) {
+            mpORBextractorLeft->mDynamicMask = dynamicMask;
+        } else if (!dynamicMask.empty()) {
             // 注意：mYoloKeyPoints（红色点）将在Frame创建后，从ORB特征点中筛选
             // 这里不再使用goodFeaturesToTrack，因为我们需要显示的是被剔除的ORB特征点
 
@@ -1682,7 +1942,8 @@ Sophus::SE3f Tracking::GrabImageRGBD(const cv::Mat &imRGB,const cv::Mat &imD, co
     } else {
         auto t_sam2_end = std::chrono::steady_clock::now();
         mCurrentFrameTiming.sam2_detect_ms = std::chrono::duration_cast<std::chrono::duration<double,std::milli>>(t_sam2_end - t_sam2_start).count();
-        std::cerr << "SAM2 Detection failed in GrabImageRGBD!" << std::endl;
+        if (semantic_on)
+            std::cerr << "SAM2 Detection failed in GrabImageRGBD!" << std::endl;
         mpORBextractorLeft->mDynamicMask = cv::Mat();
     }
 
@@ -1750,10 +2011,12 @@ Sophus::SE3f Tracking::GrabImageRGBD(const cv::Mat &imRGB,const cv::Mat &imD, co
 
     // 【新增】LK光流特征点过滤：在特征提取后对残留动态点进行二次过滤
     // LK光流法已启用，对残留动态点进行二次过滤
-    if (has_last_frame && !last_gray_image.empty() && mCurrentFrame.N > 0) {
+    if (mpDetector && mpDetector->PacLkEnabled() &&
+        has_last_frame && !last_gray_image.empty() && mCurrentFrame.N > 0) {
         cv::Mat yolo_mask = mpDetector->GetDynamicMask();
         OpticalFlowDetector* pOptFlow = mpDetector->GetOpticalFlowDetector();
         if (pOptFlow) {
+            pOptFlow->EnableFlowLog(!mExportDir.empty());
             // ===== LK 光流计时 =====
             auto t_lk_start = std::chrono::steady_clock::now();
             std::vector<int> dynamicIndices = pOptFlow->FilterDynamicFeaturePoints(
@@ -1767,11 +2030,15 @@ Sophus::SE3f Tracking::GrabImageRGBD(const cv::Mat &imRGB,const cv::Mat &imD, co
             mLKKeyPoints.clear();
             for (int idx : dynamicIndices) {
                 if (idx >= 0 && idx < mCurrentFrame.N) {
-                    // 更新动态状态为2（LK光流动态点）
-                    if (idx < (int)mCurrentFrame.mvDynamicStatus.size()) {
+                    // 已由语义掩膜标记的点保持语义原因，避免红蓝重复计数。
+                    // 光流函数内部的 outlier 标记保持原样。
+                    if (idx < (int)mCurrentFrame.mvDynamicStatus.size() &&
+                        mCurrentFrame.mvDynamicStatus[idx] == 1)
+                        continue;
+                    if (idx < (int)mCurrentFrame.mvDynamicStatus.size())
                         mCurrentFrame.mvDynamicStatus[idx] = 2;
-                    }
                     mLKKeyPoints.push_back(mCurrentFrame.mvKeys[idx].pt);
+                    mLKIndices.push_back(idx);
                 }
             }
             
@@ -1815,6 +2082,9 @@ Sophus::SE3f Tracking::GrabImageRGBD(const cv::Mat &imRGB,const cv::Mat &imD, co
                         std::memory_order_relaxed);
     }
 
+    ExportThesisFrame();
+    mExportPrevRgbTs = mExportRgbTs;
+
     return mCurrentFrame.GetPose();
 }
 
@@ -1824,11 +2094,11 @@ Sophus::SE3f Tracking::GrabImageMonocular(const cv::Mat &im, const double &times
     //mImGray = im;
     
     // 保存当前单目图像（用于稠密地图构建）
-    mCurrentRGB = im.clone();  // 彩色图像
+    mCurrentRGB = ToDisplayBgr(im, mbRGB);
     mCurrentDepth = cv::Mat(); // 单目模式通过三角化计算深度
 
     // 第一步：基础检测（YOLO+SAM2）- 在Frame创建前进行
-    cv::Mat InputImage = im.clone();
+    cv::Mat InputImage = mCurrentRGB;
     if (mpDetector->DetectAndSegment(InputImage)) {
         // 将 SAM2 分割掩码传给 ORB 提取器
         mpORBextractorLeft->mDynamicMask = mpDetector->GetDynamicMask();
@@ -1840,7 +2110,7 @@ Sophus::SE3f Tracking::GrabImageMonocular(const cv::Mat &im, const double &times
     // 检测输入图像的色彩通道，如果是3通道，转换为灰度图像，否则不转换
     if(im.channels()!=1)//检测是否输入的是灰度？
     
-       cv::cvtColor(im, mImGray, cv::COLOR_BGR2GRAY);
+       cv::cvtColor(im, mImGray, mbRGB ? cv::COLOR_RGB2GRAY : cv::COLOR_BGR2GRAY);
     
     else if (im.channels()==1)
             

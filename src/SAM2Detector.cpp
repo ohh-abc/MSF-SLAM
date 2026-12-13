@@ -7,50 +7,40 @@
 namespace ORB_SLAM3
 {
 
-// COCO class names
-static std::vector<std::string> COCO_CLASSES = {
-    "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat", "traffic light",
-    "fire hydrant", "stop sign", "parking meter", "bench", "bird", "cat", "dog", "horse", "sheep", "cow",
-    "elephant", "bear", "zebra", "giraffe", "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee",
-    "skis", "snowboard", "sports ball", "kite", "baseball bat", "baseball glove", "skateboard", "surfboard",
-    "tennis racket", "bottle", "wine glass", "cup", "fork", "knife", "spoon", "bowl", "banana", "apple",
-    "sandwich", "orange", "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch",
-    "potted plant", "bed", "dining table", "toilet", "tv", "laptop", "mouse", "remote", "keyboard",
-    "cell phone", "microwave", "oven", "toaster", "sink", "refrigerator", "book", "clock", "vase",
-    "scissors", "teddy bear", "hair drier", "toothbrush"
-};
-
-// Dynamic object classes
-// 当前只检测人（针对Bonn数据集的person tracking场景）
-static std::vector<std::string> DYNAMIC_CLASSES = {
-    "person"
-    // 其他动态物体暂时注释（可根据场景需要启用）
-    // "bicycle", "car", "motorcycle", "bus", "train", "truck", "boat", 
-    // "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe",
-    // "backpack", "umbrella", "handbag", "suitcase", "frisbee", "sports ball", 
-    // "chair", "couch", "potted plant", "dining table"
-};
+// Potentially dynamic categories in Dynamic-SLAM-YOLO.
+static const std::vector<std::string> DYNAMIC_CLASSES = {"person", "cat", "dog"};
 
 SAM2Detector::SAM2Detector(const std::string& yolo_model_path, 
                            const std::string& sam_encoder_path,
                            const std::string& sam_decoder_path,
-                           bool use_gpu,
-                           bool async_mode)
+                           const InferenceConfig& inference_config,
+                           bool async_mode,
+                           bool load_models)
     : mSAM2Interval(5), mFrameCount(0), mbHasCachedMask(false),
       mbAsyncMode(async_mode), mbStopRequested(false), mbNewFrameAvailable(false),
       mNextTrackID(0),  // 初始化跟踪ID
       mbEnableOpticalFlow(true),  // 默认启用光流检测
+      mbSemantic(load_models),
+      mbMorphology(true),
+      mbRefreshedThisFrame(false),
+      mbCoverageRejected(false),
       mMaxMaskCoverage(85.0f)  // 提高默认最大掩膜覆盖率到85%（Bonn数据集人体占比大）
 {
-    // 初始化 YOLO 检测器 (ONNX Runtime)
-    mpYoloDetector = new YoloDetection(yolo_model_path, use_gpu, COCO_CLASSES);
-    
-    // 初始化 SAM2 分割器
-    try {
-        mpSAM2 = new SAM2(sam_encoder_path, sam_decoder_path, use_gpu);
-    } catch (const std::exception& e) {
-        std::cerr << "Failed to initialize SAM2: " << e.what() << std::endl;
+    if (load_models) {
+        // 初始化 YOLO 检测器 (ONNX Runtime)
+        mpYoloDetector = new YoloDetection(yolo_model_path, inference_config, DYNAMIC_CLASSES);
+
+        // 初始化 SAM2 分割器
+        try {
+            mpSAM2 = new SAM2(sam_encoder_path, sam_decoder_path, inference_config);
+        } catch (const std::exception& e) {
+            std::cerr << "Failed to initialize SAM2: " << e.what() << std::endl;
+            mpSAM2 = nullptr;
+        }
+    } else {
+        mpYoloDetector = nullptr;
         mpSAM2 = nullptr;
+        std::cout << "[Experiment] semantic off, YOLO/SAM2 weights are not loaded" << std::endl;
     }
     
     // 初始化光流检测器
@@ -112,6 +102,9 @@ bool SAM2Detector::DetectAndSegment(const cv::Mat& image)
     // 如果不需要运行检测，直接复用缓存
     if (!should_run_detection && mbHasCachedMask) {
         mDynamicMask = mCachedMask.clone();
+        mRawMask = mCachedRawMask.empty() ? cv::Mat() : mCachedRawMask.clone();
+        mbRefreshedThisFrame = false;
+        mbCoverageRejected = false;
         return true;
     }
     
@@ -134,17 +127,21 @@ bool SAM2Detector::DetectAndSegment(const cv::Mat& image)
     
     // Detection results available in detections vector
     
+    mBoxRecords.clear();
+    mbRefreshedThisFrame = true;
+    mbCoverageRejected = false;
+    mRawMask = cv::Mat::zeros(image_bgr.size(), CV_8U);
+
     if (detections.empty()) {
         mDynamicMask = cv::Mat::zeros(image_bgr.size(), CV_8U);
         return true;
     }
     
-    // 筛选动态物体（只保留person，过滤其他所有类别）
+    // 按模型类别映射筛选 person / cat / dog，传给 SAM2 分割。
     std::vector<Detection> dynamic_detections;
     for (const auto& d : detections) {
-        std::string class_name = COCO_CLASSES[d.class_id];
-        // 只保留person类别的检测结果
-        if (class_name == "person") {
+        const std::string& class_name = mpYoloDetector->classNames().at(d.class_id);
+        if (std::find(DYNAMIC_CLASSES.begin(), DYNAMIC_CLASSES.end(), class_name) != DYNAMIC_CLASSES.end()) {
             dynamic_detections.push_back(d);
             mmDetectMap[class_name].push_back(d.box);
         }
@@ -170,7 +167,7 @@ bool SAM2Detector::DetectAndSegment(const cv::Mat& image)
     }
     
     for (const auto& d : dynamic_detections) {
-        std::string class_name = COCO_CLASSES[d.class_id];
+        const std::string& class_name = mpYoloDetector->classNames().at(d.class_id);
         cv::Rect valid_box = d.box & cv::Rect(0, 0, image_bgr.cols, image_bgr.rows);
                 
                 if (valid_box.width < 5 || valid_box.height < 5) {
@@ -179,6 +176,7 @@ bool SAM2Detector::DetectAndSegment(const cv::Mat& image)
                 
         // 🎯 记忆跟踪：匹配或创建跟踪目标
         int track_id = MatchOrCreateTrack(valid_box, class_name);
+        mBoxRecords.push_back(BoxRecord{class_name, valid_box, d.score, track_id});
         
         // 获取历史mask（如果存在）
         cv::Mat history_mask;
@@ -253,19 +251,23 @@ bool SAM2Detector::DetectAndSegment(const cv::Mat& image)
                 // 🔧 根本修复：移除上下分割平移的临时方案
                 // YOLO和SAM2坐标系已对齐（都基于原图640x480），无需手动偏移
                 
-                // 形态学处理：增强边缘膨胀（覆盖动态物体边界的ORB特征点）
-                // ORB特征点的PATCH_SIZE=31，需要足够的膨胀确保边界处的特征点被过滤
-                cv::Mat dilated;
-                // 先用较大的核膨胀以覆盖边缘不确定区域
-                cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(11, 11));
-                cv::dilate(mask, dilated, kernel);
+                // 实例掩膜（SAM2::predict 返回值）。形态学细化只做 11×11 椭圆膨胀，
+                // 关闭时原始实例掩膜仍进入同一套历史融合。
+                cv::bitwise_or(mRawMask, mask, mRawMask);
+                cv::Mat morph_input;
+                if (mbMorphology) {
+                    cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(11, 11));
+                    cv::dilate(mask, morph_input, kernel);
+                } else {
+                    morph_input = mask;
+                }
                 
                 // 🎯 记忆融合：与历史mask混合，提高时序稳定性
                 cv::Mat final_mask;
                 if (!history_mask.empty()) {
-                    final_mask = BlendMaskWithHistory(dilated, history_mask, 0.3f);
+                    final_mask = BlendMaskWithHistory(morph_input, history_mask, 0.3f);
                 } else {
-                    final_mask = dilated.clone();
+                    final_mask = morph_input.clone();
                 }
                 
                 // 更新跟踪目标的历史信息
@@ -294,12 +296,14 @@ bool SAM2Detector::DetectAndSegment(const cv::Mat& image)
         if (coverage > mMaxMaskCoverage) {
             mDynamicMask = cv::Mat::zeros(mDynamicMask.size(), CV_8U);
             mbHasCachedMask = false;
+            mbCoverageRejected = true;
             return true;
         }
     }
     
     mbHasCachedMask = true;
     mCachedMask = mDynamicMask.clone();
+    mCachedRawMask = mRawMask.clone();
     
     return true;
 }

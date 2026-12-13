@@ -24,8 +24,9 @@ public:
     SAM2Detector(const std::string& yolo_model_path, 
                  const std::string& sam_encoder_path,
                  const std::string& sam_decoder_path,
-                 bool use_gpu = false,
-                 bool async_mode = false);  // 新增：异步GPU并行模式
+                 const InferenceConfig& inference_config = {},
+                 bool async_mode = false,
+                 bool load_models = true);
     
     ~SAM2Detector();
     
@@ -62,7 +63,15 @@ public:
     void SetSAM2Interval(int interval)           { mSAM2Interval = interval; }
     void SetMaxMaskCoverage(float max_coverage)  { mMaxMaskCoverage = max_coverage; }
     void EnableOpticalFlow(bool enable)          { mbEnableOpticalFlow = enable; }
+    void SetMorphologyEnabled(bool enable)       { mbMorphology = enable; }
     void SetOpticalFlowParams(float deviation_threshold, int min_cluster_size, int temporal_window);
+
+    struct BoxRecord {
+        std::string class_name;
+        cv::Rect box;
+        float score = 0.f;
+        int track_id = -1;
+    };
 
     // ── Accessors ────────────────────────────────────────────────────────────
     // Bring the 4-argument IDynamicFilter::GetDynamicMask into scope
@@ -72,6 +81,15 @@ public:
     /** Returns the last computed dynamic mask (set after DetectAndSegment). */
     cv::Mat              GetDynamicMask()         const             { return mDynamicMask; }
     cv::Mat              GetCurrentDynamicMask()  const             { return mDynamicMask; }
+    cv::Mat              GetRawMask()             const             { return mRawMask; }
+    bool                 SemanticEnabled()        const             { return mbSemantic; }
+    bool                 MorphologyEnabled()      const             { return mbMorphology; }
+    bool                 PacLkEnabled()           const             { return mbEnableOpticalFlow; }
+    bool                 RefreshedThisFrame()     const             { return mbRefreshedThisFrame; }
+    bool                 CoverageRejected()       const             { return mbCoverageRejected; }
+    void                 NoteMaskSourceTimestamp(const std::string& ts) { mMaskSourceTs = ts; }
+    const std::string&   MaskSourceTimestamp()    const             { return mMaskSourceTs; }
+    const std::vector<BoxRecord>& BoxRecords()    const             { return mBoxRecords; }
     std::map<std::string, std::vector<cv::Mat>>    GetSegmentationMasks() const { return mmSegmentMasks; }
     std::map<std::string, std::vector<cv::Rect2i>> GetDetectionBoxes()    const { return mmDetectMap; }
 
@@ -87,6 +105,16 @@ private:
     
     // 光流检测开关
     bool mbEnableOpticalFlow;
+
+    // 语义分支与形态学细化。默认开启，保持原有判决。
+    bool mbSemantic;
+    bool mbMorphology;
+    bool mbRefreshedThisFrame;
+    bool mbCoverageRejected;
+    std::string mMaskSourceTs;
+    cv::Mat mRawMask;
+    cv::Mat mCachedRawMask;
+    std::vector<BoxRecord> mBoxRecords;
     
     // 合并的动态物体掩码
     cv::Mat mDynamicMask;
@@ -152,4 +180,3 @@ private:
 } // namespace ORB_SLAM3
 
 #endif // SAM2DETECTOR_H
-

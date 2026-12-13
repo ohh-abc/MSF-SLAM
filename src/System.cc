@@ -23,6 +23,7 @@
 #include <thread>
 #include <pangolin/pangolin.h>
 #include <iomanip>
+#include <cstdlib>
 #include <openssl/md5.h>
 #include <boost/serialization/base_object.hpp>
 #include <boost/serialization/string.hpp>
@@ -35,7 +36,15 @@
 #include <filesystem>
 #include <chrono>
 #include <cstdlib>
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <sstream>
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 #include "YoloDetect.h"
+#include "InferenceConfig.h"
+#include "VisualizationConfig.h"
 
 
 namespace ORB_SLAM3
@@ -113,6 +122,56 @@ System::System(const string &strVocFile, const string &strSettingsFile, const eS
         if(!node.empty() && node.isString())
         {
             mStrSaveAtlasToFile = (string)node;
+        }
+    }
+
+    // A non-empty sequence name identifies an offline dataset run, for which
+    // frame export is enabled by default. Any settings file can override it.
+    mbSaveFrameResults = !mStrSequence.empty();
+    node = fsSettings["System.SaveFrameResults"];
+    if(!node.empty())
+        mbSaveFrameResults = static_cast<int>(node) != 0;
+
+    node = fsSettings["System.FrameResultFormat"];
+    if(!node.empty() && node.isString())
+        mFrameResultFormat = static_cast<string>(node);
+    std::transform(mFrameResultFormat.begin(), mFrameResultFormat.end(),
+                   mFrameResultFormat.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if(mFrameResultFormat == "jpeg")
+        mFrameResultFormat = "jpg";
+    if(mFrameResultFormat != "jpg" && mFrameResultFormat != "png")
+    {
+        cerr << "[FrameExport] Unsupported format '" << mFrameResultFormat
+             << "'; using jpg." << endl;
+        mFrameResultFormat = "jpg";
+    }
+
+    node = fsSettings["System.FrameResultQuality"];
+    if(!node.empty())
+        mFrameResultQuality = std::clamp(static_cast<int>(node), 1, 100);
+
+    if(const char* no_save = std::getenv("MSF_NO_FRAME_SAVE"))
+    {
+        if(std::string(no_save) != "0")
+            mbSaveFrameResults = false;
+    }
+
+    if(mbSaveFrameResults)
+    {
+        mFrameResultsDir = mOutputDir + "frames/";
+        std::error_code createError;
+        std::filesystem::create_directories(mFrameResultsDir, createError);
+        if(createError)
+        {
+            cerr << "[FrameExport] Cannot create output directory "
+                 << mFrameResultsDir << ": " << createError.message() << endl;
+            mbSaveFrameResults = false;
+        }
+        else
+        {
+            cout << "[FrameExport] Saving every processed frame to: "
+                 << mFrameResultsDir << endl;
         }
     }
 
@@ -228,12 +287,80 @@ System::System(const string &strVocFile, const string &strSettingsFile, const eS
         }
     }
 
-    // SAM2 Detector (YOLO + SAM2)
-    std::string yolo_model = (project_root / "models" / "yolov11n.onnx").string();
-    std::string sam_encoder = (project_root / "models" / "image_encoder.onnx").string();
-    std::string sam_decoder = (project_root / "models" / "image_decoder.onnx").string();
-    mpDetector = new SAM2Detector(yolo_model, sam_encoder, sam_decoder, true, false);
-    mpDetector->SetSAM2Interval(1);
+    // Runtime-selectable inference backend and model precision.
+    InferenceConfig inference;
+    // Validated mixed FP16 deployment, with TensorRT -> CUDA -> CPU fallback.
+    inference.use_tensorrt = true;
+    inference.fp16 = true;
+    inference.sam2_encoder_fp16 = false;
+    inference.sam2_decoder_tensorrt = false;
+    inference.trt_workspace_bytes = 1ULL << 30;
+    inference.trt_cache_path = "./trt_cache/dg_quantized_sm86";
+    int sam2_interval = 5;
+    bool async_inference = false;
+    std::string yolo_name = "quantized/dg_yolo_fp16.onnx";
+    std::string sam_encoder_name = "image_encoder.onnx";
+    std::string sam_decoder_name = "quantized/image_decoder_fp16.onnx";
+    const std::string inference_config_path =
+        (project_root / "config/inference_config.yaml").string();
+    cv::FileStorage fs_inference(inference_config_path, cv::FileStorage::READ);
+    if (fs_inference.isOpened()) {
+        auto readBool = [&](const char* key, bool& value) {
+            cv::FileNode n = fs_inference[key];
+            if (!n.empty()) value = static_cast<int>(n) != 0;
+        };
+        readBool("Inference.use_gpu", inference.use_gpu);
+        readBool("Inference.use_tensorrt", inference.use_tensorrt);
+        readBool("Inference.fp16", inference.fp16);
+        readBool("Inference.int8", inference.int8);
+        readBool("Inference.sam2_encoder_int8", inference.sam2_encoder_int8);
+        readBool("Inference.sam2_decoder_int8", inference.sam2_decoder_int8);
+        readBool("Inference.sam2_encoder_fp16", inference.sam2_encoder_fp16);
+        readBool("Inference.sam2_decoder_fp16", inference.sam2_decoder_fp16);
+        readBool("Inference.sam2_encoder_tensorrt", inference.sam2_encoder_tensorrt);
+        readBool("Inference.sam2_decoder_tensorrt", inference.sam2_decoder_tensorrt);
+        readBool("Inference.async", async_inference);
+        if (!fs_inference["Inference.device_id"].empty()) fs_inference["Inference.device_id"] >> inference.device_id;
+        if (!fs_inference["Inference.intra_op_threads"].empty()) fs_inference["Inference.intra_op_threads"] >> inference.intra_op_threads;
+        if (!fs_inference["Inference.inter_op_threads"].empty()) fs_inference["Inference.inter_op_threads"] >> inference.inter_op_threads;
+        if (!fs_inference["Inference.sam2_interval"].empty()) fs_inference["Inference.sam2_interval"] >> sam2_interval;
+        if (!fs_inference["Inference.trt_workspace_mb"].empty()) {
+            int workspace_mb = 2048;
+            fs_inference["Inference.trt_workspace_mb"] >> workspace_mb;
+            inference.trt_workspace_bytes = static_cast<size_t>(workspace_mb) << 20;
+        }
+        if (!fs_inference["Inference.trt_cache_path"].empty()) fs_inference["Inference.trt_cache_path"] >> inference.trt_cache_path;
+        if (!fs_inference["Inference.yolo_model"].empty()) fs_inference["Inference.yolo_model"] >> yolo_name;
+        if (!fs_inference["Inference.sam2_encoder"].empty()) fs_inference["Inference.sam2_encoder"] >> sam_encoder_name;
+        if (!fs_inference["Inference.sam2_decoder"].empty()) fs_inference["Inference.sam2_decoder"] >> sam_decoder_name;
+    }
+    auto modelPath = [&](const std::string& name) {
+        std::filesystem::path p(name);
+        return (p.is_absolute() ? p : project_root / "models" / p).string();
+    };
+    const std::filesystem::path cache_path(inference.trt_cache_path);
+    if (!cache_path.is_absolute())
+        inference.trt_cache_path = (project_root / cache_path).lexically_normal().string();
+    auto envOn = [](const char* key, bool fallback) {
+        const char* value = std::getenv(key);
+        if(!value || !*value)
+            return fallback;
+        return std::string(value) != "0";
+    };
+    const bool exp_semantic = envOn("MSF_SEMANTIC", true);
+    const bool exp_morphology = envOn("MSF_MORPHOLOGY", true);
+    const bool exp_pac = envOn("MSF_PAC_LK", true);
+    mpDetector = new SAM2Detector(modelPath(yolo_name), modelPath(sam_encoder_name),
+                                  modelPath(sam_decoder_name), inference, async_inference,
+                                  exp_semantic);
+    mpDetector->SetSAM2Interval(std::max(1, sam2_interval));
+    mpDetector->SetMorphologyEnabled(exp_morphology);
+    mpDetector->EnableOpticalFlow(exp_pac);
+    cout << "[Experiment] semantic=" << (exp_semantic ? 1 : 0)
+         << " morphology=" << (exp_morphology ? 1 : 0)
+         << " pac_lk=" << (exp_pac ? 1 : 0)
+         << " sam2_interval=" << std::max(1, sam2_interval)
+         << " yolo=" << yolo_name << endl;
     
     // Dense Mapper (稠密地图构建) - 从配置文件加载参数
     std::string dense_config_path = (project_root / "config/dense_mapping_config.yaml").string();
@@ -267,6 +394,11 @@ System::System(const string &strVocFile, const string &strSettingsFile, const eS
                              mpAtlas, mpKeyFrameDatabase, strSettingsFile, mSensor, settings_, strSequence);
 
     mpTracker->SetDetector(mpDetector);
+    if(const char* export_dir = std::getenv("MSF_EXPORT_DIR"))
+    {
+        if(*export_dir)
+            mpTracker->ConfigureExport(export_dir);
+    }
         
     //Initialize the Local Mapping thread and launch
     mpLocalMapper = new LocalMapping(this, mpAtlas, mSensor==MONOCULAR || mSensor==IMU_MONOCULAR,
@@ -412,6 +544,8 @@ Sophus::SE3f System::TrackStereo(const cv::Mat &imLeft, const cv::Mat &imRight, 
 
     Sophus::SE3f Tcw = mpTracker->GrabImageStereo(imLeftToFeed,imRightToFeed,timestamp,filename,imLeft);
 
+    SaveCurrentFrameResult(timestamp);
+
     // std::cout << "out grabber" << std::endl;
 
     unique_lock<mutex> lock2(mMutexState);
@@ -485,6 +619,8 @@ Sophus::SE3f System::TrackRGBD(const cv::Mat &im, const cv::Mat &depthmap, const
             mpTracker->GrabImuData(vImuMeas[i_imu]);
 
     Sophus::SE3f Tcw = mpTracker->GrabImageRGBD(imToFeed,imDepthToFeed,timestamp,filename);
+
+    SaveCurrentFrameResult(timestamp);
 
     unique_lock<mutex> lock2(mMutexState);
     mTrackingState = mpTracker->mState;
@@ -562,12 +698,189 @@ Sophus::SE3f System::TrackMonocular(const cv::Mat &im, const double &timestamp, 
 
     Sophus::SE3f Tcw = mpTracker->GrabImageMonocular(imToFeed,timestamp,filename);
 
+    SaveCurrentFrameResult(timestamp);
+
     unique_lock<mutex> lock2(mMutexState);
     mTrackingState = mpTracker->mState;
     mTrackedMapPoints = mpTracker->mCurrentFrame.mvpMapPoints;
     mTrackedKeyPointsUn = mpTracker->mCurrentFrame.mvKeysUn;
 
     return Tcw;
+}
+
+void System::SaveCurrentFrameResult(double timestamp)
+{
+    if(!mbSaveFrameResults || !mpFrameDrawer)
+        return;
+
+    const std::uint64_t frameResultIndex = mnFrameResultIndex++;
+    try
+    {
+        const float imageScale = mpTracker ? mpTracker->GetImageScale() : 1.f;
+        cv::Mat leftResult = mpFrameDrawer->DrawFrame(imageScale);
+        if(leftResult.empty())
+        {
+            cerr << "[FrameExport] Skipping an empty visualization frame." << endl;
+            return;
+        }
+
+        // Match the dynamic-object annotations shown by Viewer. Detection
+        // coordinates refer to the detector input, while DrawFrame may be
+        // scaled and has an extra HUD row at the bottom.
+        if(mpDetector)
+        {
+            const auto detectionBoxes = mpDetector->GetDetectionBoxes();
+            const cv::Mat dynamicMask = mpDetector->GetDynamicMask();
+            cv::Size sourceSize;
+            if(!dynamicMask.empty())
+                sourceSize = dynamicMask.size();
+            else if(mpTracker && !mpTracker->mCurrentRGB.empty())
+                sourceSize = mpTracker->mCurrentRGB.size();
+
+            if(sourceSize.width > 0 && sourceSize.height > 0)
+            {
+                const int contentWidth = std::min(
+                    leftResult.cols,
+                    std::max(1, static_cast<int>(std::lround(
+                        sourceSize.width / std::max(imageScale, 0.0001f)))));
+                const int contentHeight = std::min(
+                    leftResult.rows,
+                    std::max(1, static_cast<int>(std::lround(
+                        sourceSize.height / std::max(imageScale, 0.0001f)))));
+                const float scaleX = static_cast<float>(contentWidth) /
+                                     sourceSize.width;
+                const float scaleY = static_cast<float>(contentHeight) /
+                                     sourceSize.height;
+                const cv::Rect imageBounds(0, 0, contentWidth, contentHeight);
+
+                // Display the SAM2/optical-flow segmentation result as a
+                // translucent red mask while keeping the underlying image and
+                // tracked features visible. Use nearest-neighbour resizing so
+                // the binary mask boundary is not blurred.
+                if(kShowDynamicMaskOverlay && !dynamicMask.empty())
+                {
+                    cv::Mat maskMono;
+                    if(dynamicMask.channels() == 1)
+                        maskMono = dynamicMask;
+                    else if(dynamicMask.channels() == 3)
+                        cv::cvtColor(dynamicMask, maskMono, cv::COLOR_BGR2GRAY);
+                    else if(dynamicMask.channels() == 4)
+                        cv::cvtColor(dynamicMask, maskMono, cv::COLOR_BGRA2GRAY);
+
+                    if(!maskMono.empty())
+                    {
+                        cv::Mat displayMask;
+                        cv::resize(maskMono, displayMask, imageBounds.size(),
+                                   0, 0, cv::INTER_NEAREST);
+                        cv::threshold(displayMask, displayMask, 0, 255,
+                                      cv::THRESH_BINARY);
+
+                        cv::Mat imageRoi = leftResult(imageBounds);
+                        cv::Mat maskColor(imageRoi.size(), imageRoi.type(),
+                                          kDynamicMaskOverlayColor);
+                        cv::Mat blended;
+                        cv::addWeighted(imageRoi, 1.0 - kDynamicMaskOverlayAlpha,
+                                        maskColor, kDynamicMaskOverlayAlpha,
+                                        0, blended);
+                        blended.copyTo(imageRoi, displayMask);
+
+                        std::vector<std::vector<cv::Point>> contours;
+                        cv::findContours(displayMask.clone(), contours,
+                                         cv::RETR_EXTERNAL,
+                                         cv::CHAIN_APPROX_SIMPLE);
+                        cv::drawContours(leftResult, contours, -1,
+                                         kDynamicMaskOverlayColor, 1,
+                                         cv::LINE_AA);
+                    }
+                }
+
+                for(const auto& detection : detectionBoxes)
+                {
+                    for(const cv::Rect2i& box : detection.second)
+                    {
+                        cv::Rect scaledBox(
+                            static_cast<int>(std::lround(box.x * scaleX)),
+                            static_cast<int>(std::lround(box.y * scaleY)),
+                            static_cast<int>(std::lround(box.width * scaleX)),
+                            static_cast<int>(std::lround(box.height * scaleY)));
+                        scaledBox &= imageBounds;
+                        if(scaledBox.empty())
+                            continue;
+
+                        if (!kShowDynamicMaskOverlay)
+                        {
+                            cv::Mat roi = leftResult(scaledBox);
+                            cv::Mat color(roi.size(), CV_8UC3,
+                                          cv::Scalar(40, 120, 255));
+                            cv::addWeighted(color, 0.15, roi, 0.85, 0, roi);
+                        }
+                        cv::rectangle(leftResult, scaledBox,
+                                      cv::Scalar(40, 170, 255), 2,
+                                      cv::LINE_AA);
+
+                        int baseline = 0;
+                        const cv::Size textSize = cv::getTextSize(
+                            detection.first, cv::FONT_HERSHEY_SIMPLEX,
+                            0.45, 1, &baseline);
+                        const int labelTop = std::max(
+                            0, scaledBox.y - textSize.height - 6);
+                        cv::Rect labelBackground(
+                            scaledBox.x, labelTop,
+                            std::min(textSize.width + 8,
+                                     contentWidth - scaledBox.x),
+                            std::min(textSize.height + 6,
+                                     contentHeight - labelTop));
+                        if(!labelBackground.empty())
+                            cv::rectangle(leftResult, labelBackground,
+                                          cv::Scalar(20, 80, 180),
+                                          cv::FILLED);
+                        cv::putText(leftResult, detection.first,
+                                    cv::Point(scaledBox.x + 4,
+                                              std::max(textSize.height,
+                                                       scaledBox.y - 3)),
+                                    cv::FONT_HERSHEY_SIMPLEX, 0.45,
+                                    cv::Scalar(220, 235, 255), 1,
+                                    cv::LINE_AA);
+                    }
+                }
+            }
+        }
+
+        cv::Mat result = leftResult;
+        if(mpFrameDrawer->both)
+        {
+            const cv::Mat rightResult = mpFrameDrawer->DrawRightFrame(imageScale);
+            if(!rightResult.empty())
+                cv::hconcat(leftResult, rightResult, result);
+        }
+
+        std::ostringstream timestampText;
+        timestampText << std::fixed << std::setprecision(6) << timestamp;
+        std::string timestampPart = timestampText.str();
+        std::replace(timestampPart.begin(), timestampPart.end(), '.', '_');
+
+        std::ostringstream fileName;
+        fileName << mFrameResultsDir << "frame_"
+                 << std::setw(6) << std::setfill('0') << frameResultIndex
+                 << "_" << timestampPart << "." << mFrameResultFormat;
+
+        std::vector<int> writeParameters;
+        if(mFrameResultFormat == "jpg")
+            writeParameters = {cv::IMWRITE_JPEG_QUALITY, mFrameResultQuality};
+        else
+            writeParameters = {cv::IMWRITE_PNG_COMPRESSION, 3};
+
+        if(!cv::imwrite(fileName.str(), result, writeParameters))
+            cerr << "[FrameExport] Failed to save: " << fileName.str() << endl;
+    }
+    catch(const cv::Exception& e)
+    {
+        cerr << "[FrameExport] OpenCV error: " << e.what() << endl;
+    }
+    catch(const std::exception& e)
+    {
+        cerr << "[FrameExport] Error: " << e.what() << endl;
+    }
 }
 
 
@@ -1689,6 +2002,14 @@ void System::EnableDenseMapping(bool enable)
     mbEnableDenseMapping = enable;
 }
 
+void System::SetExportFrameMeta(const std::string& rgb_ts, const std::string& depth_ts,
+                                const std::string& rgb_path, const std::string& depth_path,
+                                int index)
+{
+    if(mpTracker)
+        mpTracker->SetExportFrameMeta(rgb_ts, depth_ts, rgb_path, depth_path, index);
+}
+
 void System::SaveDenseMap(const std::string& filename)
 {
     if (!mpDenseMapper) return;
@@ -1780,4 +2101,3 @@ System::~System()
 }
 
 } //namespace ORB_SLAM
-
