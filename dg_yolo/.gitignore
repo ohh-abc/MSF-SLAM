@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.cache/
+.ultralytics/
+Ultralytics/
+.pytest_cache/
+runs/
+*.pt
+*.onnx
+*.engine
+*.torchscript
+*.zip
+datasets/dynamic/images/
+datasets/dynamic/labels/

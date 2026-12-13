@@ -1,0 +1,9 @@
+# Paths resolve relative to THIS YAML, not Ultralytics' global datasets_dir.
+path: ../../Dynamic-SLAM-YOLO
+train: images/train
+val: images/val
+nc: 3
+names:
+  0: person
+  1: cat
+  2: dog

@@ -1,0 +1,26 @@
+# Recovery from the audited finite epoch20.pt checkpoint in the local b4 run.
+# Preserve 640/full/P2, batch4/nbs16 and the existing 200-epoch cosine schedule.
+# AMP is disabled and the base LR is deliberately reduced, so this is a changed
+# stability protocol, not a bitwise continuation of the original experiment.
+extends: configs/train.yaml
+batch: 4
+nbs: 16
+workers: 2
+imgsz: 640
+amp: false
+lr0: 0.0003
+name: yolo11n_dg_b4_recovered_fp32
+dg_runtime:
+  dcn_backend: torchvision
+  cuda_memory_fraction: 0.85
+  memory_log_interval: 100
+  cuda_debug: false
+  # Check DCN values without making every CUDA operation synchronous.
+  dcn_debug_checks: true
+  # Stock Ultralytics resume discards amp/lr0 overrides. DgTrainer explicitly
+  # restores these after checkpoint arguments and optimizer state are loaded.
+  resume_overrides:
+    amp: false
+    lr0: 0.0003
+  # Fork output files; do not overwrite the failed run or its CSV/logs.
+  resume_name: yolo11n_dg_b4_recovered_fp32

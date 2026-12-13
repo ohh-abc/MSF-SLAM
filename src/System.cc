@@ -350,15 +350,19 @@ System::System(const string &strVocFile, const string &strSettingsFile, const eS
     const bool exp_semantic = envOn("MSF_SEMANTIC", true);
     const bool exp_morphology = envOn("MSF_MORPHOLOGY", true);
     const bool exp_pac = envOn("MSF_PAC_LK", true);
+    const bool exp_gcc = envOn("MSF_GCC", true);
     mpDetector = new SAM2Detector(modelPath(yolo_name), modelPath(sam_encoder_name),
                                   modelPath(sam_decoder_name), inference, async_inference,
                                   exp_semantic);
     mpDetector->SetSAM2Interval(std::max(1, sam2_interval));
     mpDetector->SetMorphologyEnabled(exp_morphology);
     mpDetector->EnableOpticalFlow(exp_pac);
+    if(mpDetector->GetOpticalFlowDetector())
+        mpDetector->GetOpticalFlowDetector()->EnableGeometricConsistency(exp_gcc);
     cout << "[Experiment] semantic=" << (exp_semantic ? 1 : 0)
          << " morphology=" << (exp_morphology ? 1 : 0)
          << " pac_lk=" << (exp_pac ? 1 : 0)
+         << " gcc=" << (exp_gcc ? 1 : 0)
          << " sam2_interval=" << std::max(1, sam2_interval)
          << " yolo=" << yolo_name << endl;
     

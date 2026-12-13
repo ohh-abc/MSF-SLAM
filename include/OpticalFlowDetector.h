@@ -94,6 +94,8 @@ public:
     };
 
     void EnableFlowLog(bool enable) { mbLogFlow = enable; }
+    void EnableGeometricConsistency(bool enable) { mbGeometricConsistency = enable; }
+    bool GeometricConsistencyEnabled() const { return mbGeometricConsistency; }
     const std::vector<FlowObservation>& FlowLog() const { return mFlowLog; }
     int LastPyramidLevel() const { return mLastPyramidLevel; }
     
@@ -280,6 +282,7 @@ private:
     int mTrackedPointsCount;        // 跟踪的点数
     int mDynamicPointsCount;        // 检测到的动态点数
     bool mbLogFlow = false;
+    bool mbGeometricConsistency = true;
     int mLastPyramidLevel = 0;
     std::vector<FlowObservation> mFlowLog;
     

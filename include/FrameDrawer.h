@@ -84,6 +84,10 @@ protected:
 
     Atlas* mpAtlas;
 
+    // DrawFrame can be called by both the viewer thread and the synchronous
+    // per-frame result exporter. Serialize the complete render operation
+    // because it also updates the HUD counters.
+    std::mutex mDrawMutex;
     std::mutex mMutex;
     vector<pair<cv::Point2f, cv::Point2f> > mvTracks;
 

@@ -109,3 +109,18 @@ GPSSLAM/dataset/
 pcd/
 dataset/
 output/
+
+# Weights, caches, and generated results stay outside the source branch.
+models/
+*.onnx
+*.engine
+*.pdf
+*.pcd
+trt_cache/
+evaluation_results/
+tmp/
+dg_yolo/runs/
+dg_yolo/.cache/
+dg_yolo/datasets/
+dg_yolo/.pytest_cache/
+tools/point_cloud_processor/build/

@@ -33,7 +33,8 @@ Camera.fps: 30.0
 # Camera.bf: 40.6
 Camera.bf: 40.54
 # Color order of the images (0: BGR, 1: RGB. It is ignored if images are grayscale)
-Camera.RGB: 1
+# rgbd_tum.cc loads color frames with cv::IMREAD_COLOR, which always returns BGR.
+Camera.RGB: 0
 
 # Close/Far threshold. Baseline times.
 ThDepth: 40.0
@@ -110,3 +111,7 @@ Viewer.ViewpointY: -0.7
 Viewer.ViewpointZ: -1.8
 Viewer.ViewpointF: 500
 
+# Save the annotated visualization for every processed dataset frame.
+System.SaveFrameResults: 1
+System.FrameResultFormat: "jpg"
+System.FrameResultQuality: 95

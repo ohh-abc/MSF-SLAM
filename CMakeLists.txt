@@ -88,7 +88,8 @@ if(USE_TENSORRT)
     
     if(TENSORRT_LIB AND TENSORRT_INCLUDE)
         message(STATUS "TensorRT found: ${TENSORRT_LIB}")
-        add_definitions(-DUSE_TENSORRT)
+        set_source_files_properties(src/YoloDetect.cpp src/SAM2.cpp
+            PROPERTIES COMPILE_DEFINITIONS USE_TENSORRT)
         set(TENSORRT_ENABLED TRUE)
         
         # 创建 TRT 缓存目录
@@ -203,13 +204,19 @@ add_library(${PROJECT_NAME} SHARED
         include/DenseMapper.h)
 
 add_subdirectory(Thirdparty/g2o)
+# Keep the matching library beside ORB_SLAM3. A separate build in
+# Thirdparty/g2o/build must not overwrite the library used by this application.
+set_target_properties(g2o PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/lib")
 
 target_link_libraries(${PROJECT_NAME}
         ${OpenCV_LIBS}
         ${EIGEN3_LIBS}
         ${Pangolin_LIBRARIES}
         ${PROJECT_SOURCE_DIR}/Thirdparty/DBoW2/lib/libDBoW2.so
-        ${PROJECT_SOURCE_DIR}/Thirdparty/g2o/lib/libg2o.so
+        # Use the target so g2o is rebuilt with this build's Eigen/ISA flags.
+        # A raw .so path can silently reuse an ABI-incompatible standalone build.
+        g2o
         ${ONNXRUNTIME_LIB}
         ${PCL_LIBRARIES}
         -lboost_serialization
@@ -372,3 +379,13 @@ add_executable(test_binary_load
 target_link_libraries(test_binary_load
         ${OpenCV_LIBS}
         ${PROJECT_SOURCE_DIR}/Thirdparty/DBoW2/lib/libDBoW2.so)
+
+add_executable(test_g2o_pose EXCLUDE_FROM_ALL tools/tests/test_g2o_pose.cpp)
+target_link_libraries(test_g2o_pose g2o)
+
+# Standalone benchmark of the same detector/segmenter used by SLAM.
+if(ONNXRUNTIME_FOUND)
+    add_executable(benchmark_inference EXCLUDE_FROM_ALL
+        tools/benchmark_inference.cpp src/YoloDetect.cpp src/SAM2.cpp)
+    target_link_libraries(benchmark_inference ${OpenCV_LIBS} ${ONNXRUNTIME_LIB})
+endif()

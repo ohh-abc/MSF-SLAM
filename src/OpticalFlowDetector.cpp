@@ -890,16 +890,25 @@ std::vector<int> OpticalFlowDetector::FilterDynamicFeaturePoints(
     // 统计通过前后向校验的点
     int valid_count = 0;
     int dynamic_count = 0;
+
+    // GCC：邻域光流不一致的跟踪不进入后续动态判决。默认开启。
+    std::vector<uchar> gcc_status(curr_pts.size(), 0);
+    for (size_t i = 0; i < curr_pts.size(); i++) {
+        if (!status[i] || !status_back[i])
+            continue;
+        float fb_error = Distance(curr_pts[i], curr_pts_back[i]);
+        if (fb_error <= mFBErrorThreshold && IsInImage(prev_pts_tracked[i], prev_img.size()))
+            gcc_status[i] = 1;
+    }
+    if (mbGeometricConsistency)
+        MotionConsistencyCheck(curr_pts, prev_pts_tracked, gcc_status, mMotionConsistencyThreshold);
     
     // 计算所有有效光流向量的中值（代表相机运动的主光流）
     std::vector<cv::Point2f> flow_vectors;
     for (size_t i = 0; i < curr_pts.size(); i++) {
-        if (status[i] && status_back[i]) {
-            float fb_error = Distance(curr_pts[i], curr_pts_back[i]);
-            if (fb_error <= mFBErrorThreshold && IsInImage(prev_pts_tracked[i], prev_img.size())) {
-                cv::Point2f flow = prev_pts_tracked[i] - curr_pts[i];
-                flow_vectors.push_back(flow);
-            }
+        if (gcc_status[i]) {
+            cv::Point2f flow = prev_pts_tracked[i] - curr_pts[i];
+            flow_vectors.push_back(flow);
         }
     }
     
@@ -955,6 +964,11 @@ std::vector<int> OpticalFlowDetector::FilterDynamicFeaturePoints(
             log_early(fb_error, "out_of_image");
             continue;
         }
+
+        if (mbGeometricConsistency && !gcc_status[i]) {
+            log_early(fb_error, "gcc_fail");
+            continue;
+        }
         
         valid_count++;
         int curr_idx = candidate_indices[i];
@@ -964,7 +978,7 @@ std::vector<int> OpticalFlowDetector::FilterDynamicFeaturePoints(
         float decision_error = -1.f;
         
         // 如果有位姿信息，使用几何一致性检测
-        if (hasPose) {
+        if (mbGeometricConsistency && hasPose) {
             // 计算期望位置（基于SLAM位姿）
             cv::Point2f expected_pt;
             bool has_expected = false;

@@ -1,0 +1,6 @@
+# Supplemental tools only. setup_conda.ps1 preserves the installed CV/CUDA stack.
+pycocotools>=2.0.7
+tensorboard>=2.14
+onnx>=1.14
+onnxruntime>=1.16
+pytest>=8,<9

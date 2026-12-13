@@ -1,0 +1,32 @@
+%YAML:1.0
+
+# Inference backend. TensorRT requires configuring with -DUSE_TENSORRT=ON.
+Inference.use_gpu: 1
+Inference.use_tensorrt: 1
+Inference.fp16: 1
+Inference.int8: 0
+Inference.sam2_encoder_int8: 0
+Inference.sam2_decoder_int8: 0
+Inference.sam2_encoder_fp16: 0
+Inference.sam2_decoder_fp16: 1
+Inference.sam2_encoder_tensorrt: 1
+Inference.sam2_decoder_tensorrt: 0
+Inference.device_id: 0
+Inference.trt_workspace_mb: 1024
+Inference.trt_cache_path: "./trt_cache/dg_quantized_sm86"
+
+# CPU/fallback execution settings. Excessive ORT threads contend with SLAM.
+Inference.intra_op_threads: 2
+Inference.inter_op_threads: 1
+
+# Run YOLO + SAM2 once every N frames and reuse the latest mask in between.
+Inference.sam2_interval: 5
+Inference.async: 0
+
+# Validated on RTX 3060 Laptop. YOLO and decoder use mixed FP16 weights.
+# Preserve encoder FP32 with TensorRT; its TensorRT FP16 stress test changed
+# the selected mask. Decoder uses CUDA FP16 for better mask consistency.
+# Public IO stays float32. INT8 candidates remain available for experiments.
+Inference.yolo_model: "quantized/dg_yolo_fp16.onnx"
+Inference.sam2_encoder: "image_encoder.onnx"
+Inference.sam2_decoder: "quantized/image_decoder_fp16.onnx"

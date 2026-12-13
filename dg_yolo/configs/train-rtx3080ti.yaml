@@ -1,0 +1,13 @@
+# Local 12 GiB starting point; 200-epoch stability is not established by a smoke test.
+# Inherits optimizer, schedule, augmentations and the full P2 architecture.
+extends: configs/train.yaml
+batch: 4
+nbs: 16  # standard warmup ramps; accumulation reaches 4 afterwards
+workers: 2
+imgsz: 640
+name: yolo11n_dg_b4
+dg_runtime:
+  dcn_backend: torchvision
+  cuda_memory_fraction: 0.85  # caps the allocator, not all driver/other process allocations
+  memory_log_interval: 100
+  cuda_debug: false

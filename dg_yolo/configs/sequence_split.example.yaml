@@ -1,0 +1,7 @@
+# Replace these with actual sequence folder names. A sequence cannot cross splits.
+train:
+  - tum_freiburg3_walking_xyz
+  - bonn_balloon_train
+val:
+  - tum_freiburg3_walking_halfsphere
+  - bonn_balloon_validation

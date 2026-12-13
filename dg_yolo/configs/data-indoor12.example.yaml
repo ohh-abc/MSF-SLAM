@@ -1,0 +1,19 @@
+# Example only. Existing Dynamic-SLAM-YOLO labels contain person/cat/dog ONLY.
+# Do not point this at the existing 3-class dataset without relabeling class IDs.
+path: ../datasets/dynamic
+train: images/train
+val: images/val
+nc: 12
+names:
+  0: person
+  1: bicycle
+  2: car
+  3: motorcycle
+  4: bus
+  5: truck
+  6: cat
+  7: dog
+  8: box
+  9: laptop
+  10: chair
+  11: table

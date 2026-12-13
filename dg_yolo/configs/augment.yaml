@@ -1,0 +1,14 @@
+# Optional overrides: python train.py --set mosaic=0.2 --set mixup=0.05
+mosaic: 0.30
+mixup: 0.05
+hsv_h: 0.015
+hsv_s: 0.50
+hsv_v: 0.30
+fliplr: 0.50
+flipud: 0.0
+scale: 0.40
+translate: 0.10
+degrees: 0.0
+shear: 0.0
+perspective: 0.0
+close_mosaic: 10

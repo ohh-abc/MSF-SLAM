@@ -1,0 +1,47 @@
+# Full YOLO11n RepConv + DCNv3 + DyHead + P2 detector, nc overridden from data.yaml.
+nc: 3
+scale: n
+scales:
+  n: [0.50, 0.25, 1024]
+dg:
+  repconv: true
+  dcnv3: true
+  dyhead: true
+  p2: true
+  backend: auto
+  groups: 4
+  hidden: 64
+  blocks: 1
+# [from, repeats, module, args]; channels here precede width scaling.
+backbone:
+  - [-1, 1, Conv, [64, 3, 2]]
+  - [-1, 1, Conv, [128, 3, 2]]
+  - [-1, 2, C3k2, [256, false, 0.25]]
+  - [-1, 1, RepConv, [256, 3, 2]]
+  - [-1, 2, DCNv3_C3k2, [512, false, 0.25, 1, true, 4, auto]]
+  - [-1, 1, RepConv, [512, 3, 2]]
+  - [-1, 2, DCNv3_C3k2, [512, true, 0.5, 1, true, 4, auto]]
+  - [-1, 1, RepConv, [1024, 3, 2]]
+  - [-1, 2, DCNv3_C3k2, [1024, true, 0.5, 1, true, 4, auto]]
+  - [-1, 1, SPPF, [1024, 5]]
+  - [-1, 2, C2PSA, [1024]]
+head:
+  - [-1, 1, nn.Upsample, [null, 2, nearest]]
+  - [[-1, 6], 1, Concat, [1]]
+  - [-1, 2, C3k2, [512, false]]
+  - [-1, 1, nn.Upsample, [null, 2, nearest]]
+  - [[-1, 4], 1, Concat, [1]]
+  - [-1, 2, C3k2, [256, false]]
+  - [-1, 1, nn.Upsample, [null, 2, nearest]]
+  - [[-1, 2], 1, Concat, [1]]
+  - [-1, 2, C3k2, [128, false]]  # 19 P2 /4
+  - [-1, 1, RepConv, [128, 3, 2]]
+  - [[-1, 16], 1, Concat, [1]]
+  - [-1, 2, C3k2, [256, false]]  # 22 P3 /8
+  - [-1, 1, RepConv, [256, 3, 2]]
+  - [[-1, 13], 1, Concat, [1]]
+  - [-1, 2, C3k2, [512, false]]  # 25 P4 /16
+  - [-1, 1, RepConv, [512, 3, 2]]
+  - [[-1, 10], 1, Concat, [1]]
+  - [-1, 2, C3k2, [1024, true]]  # 28 P5 /32
+  - [[19, 22, 25, 28], 1, DyDetect, [nc, 64, 1, 4, auto]]

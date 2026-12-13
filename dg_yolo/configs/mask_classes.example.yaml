@@ -1,0 +1,4 @@
+# Semantic mask pixel value -> target class name. 0 is background, left unmapped.
+1: person
+2: cat
+3: dog

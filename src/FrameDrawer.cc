@@ -38,6 +38,7 @@ FrameDrawer::FrameDrawer(Atlas* pAtlas):both(false),mpAtlas(pAtlas)
 
 cv::Mat FrameDrawer::DrawFrame(float imageScale)
 {
+    unique_lock<mutex> drawLock(mDrawMutex);
     cv::Mat im;
     vector<cv::KeyPoint> vIniKeys; // Initialization: KeyPoints in reference frame
     vector<int> vMatches; // Initialization: correspondeces with reference keypoints
@@ -228,6 +229,7 @@ cv::Mat FrameDrawer::DrawFrame(float imageScale)
 
 cv::Mat FrameDrawer::DrawRightFrame(float imageScale)
 {
+    unique_lock<mutex> drawLock(mDrawMutex);
     cv::Mat im;
     vector<cv::KeyPoint> vIniKeys; // Initialization: KeyPoints in reference frame
     vector<int> vMatches; // Initialization: correspondeces with reference keypoints

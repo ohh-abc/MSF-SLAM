@@ -8,8 +8,8 @@ namespace ORB_SLAM3
 
 // Shared style for the live viewer and exported frames (OpenCV BGR order).
 constexpr bool kShowDynamicMaskOverlay = true;
-constexpr double kDynamicMaskOverlayAlpha = 0.25;
-const cv::Scalar kDynamicMaskOverlayColor(160, 160, 255);
+constexpr double kDynamicMaskOverlayAlpha = 0.35;
+const cv::Scalar kDynamicMaskOverlayColor(0, 0, 255);
 
 } // namespace ORB_SLAM3
 
